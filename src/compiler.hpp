@@ -44,6 +44,8 @@ public:
                     ctx.fn_table[fn->name] = FnSig{id, static_cast<uint8_t>(fn->params.size())};
                     ctx.functions.push_back(Function{fn->name, static_cast<uint8_t>(fn->params.size()), Chunk{}});
                 }
+            } else if (auto* l = std::get_if<LetStmt>(&s->node)) {
+                register_global(l->name, ctx);
             }
         }
 
@@ -137,7 +139,7 @@ private:
         return it->second;
     }
 
-    uint16_t declare_global(const std::string& name, Chunk& chunk, CompileCtx& ctx) const {
+    uint16_t register_global(const std::string& name, CompileCtx& ctx) const {
         auto it = ctx.globals.find(name);
         if (it != ctx.globals.end()) return it->second;
         if (ctx.global_names.size() >= UINT16_MAX) {
@@ -146,6 +148,11 @@ private:
         uint16_t slot = static_cast<uint16_t>(ctx.global_names.size());
         ctx.globals[name] = slot;
         ctx.global_names.push_back(name);
+        return slot;
+    }
+
+    uint16_t declare_global(const std::string& name, Chunk& chunk, CompileCtx& ctx) const {
+        uint16_t slot = register_global(name, ctx);
         chunk.add_global(name);
         return slot;
     }

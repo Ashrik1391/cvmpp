@@ -447,6 +447,32 @@ TEST("vm_functions_recursion_and_implicit_returns") {
     assert_all_modes(src, "nil\nnil\n-3\n20\n");
 }
 
+TEST("vm_functions_read_and_mutate_top_level_globals") {
+    const std::string src =
+        "fn get_late() { return late_g; }\n"
+        "fn bump_late(d) { late_g = late_g + d; return late_g; }\n"
+        "let counter = 10;\n"
+        "let late_g = 100;\n"
+        "fn inc_counter() {\n"
+        "    counter = counter + 1;\n"
+        "    return counter;\n"
+        "}\n"
+        "fn shadow_param(counter) {\n"
+        "    counter = counter + 50;\n"
+        "    return counter;\n"
+        "}\n"
+        "print inc_counter();\n"
+        "print inc_counter();\n"
+        "print counter;\n"
+        "print get_late();\n"
+        "print bump_late(25);\n"
+        "print late_g;\n"
+        "print shadow_param(5);\n"
+        "print counter;\n";
+
+    assert_all_modes(src, "11\n12\n12\n100\n125\n125\n55\n12\n");
+}
+
 TEST("vm_examples_end_to_end") {
     assert_all_modes(read_example_file("opt_demo.cvm"), "40\ntrue\n");
     assert_all_modes(read_example_file("rec_fib.cvm"), "55\n6765\n");
@@ -529,12 +555,64 @@ TEST("runtime_errors_both_dispatch_modes") {
                        "Integer division overflow");
     assert_runtime_err("let m = -9223372036854775807 - 1; let k = -1; print m % k;",
                        "Integer modulo overflow");
+    assert_runtime_err("let a = 9223372036854775807; print a + 1;", "Integer overflow");
+    assert_runtime_err("let a = -9223372036854775807 - 1; print a + (-1);", "Integer overflow");
+    assert_runtime_err("print 9223372036854775807 + 1;", "Integer overflow");
+    assert_runtime_err("let a = -9223372036854775807 - 1; print a - 1;", "Integer overflow");
+    assert_runtime_err("let a = -9223372036854775807 - 1; print 0 - a;", "Integer overflow");
+    assert_runtime_err("let a = 9223372036854775807; print a - (-1);", "Integer overflow");
+    assert_runtime_err("let a = 9223372036854775807; print a * 2;", "Integer overflow");
+    assert_runtime_err("let a = -9223372036854775807 - 1; let b = -1; print a * b;",
+                       "Integer overflow");
+    assert_runtime_err("let a = -9223372036854775807 - 1; print a * 2;", "Integer overflow");
+    assert_runtime_err("let a = -9223372036854775807 - 1; print -a;", "Integer overflow");
+    assert_runtime_err("print -(-9223372036854775807 - 1);", "Integer overflow");
     assert_runtime_err("print 1 + true;", "Type error: expected integer");
     assert_runtime_err("print !1;", "Type error: expected boolean");
     assert_runtime_err("if (1) { print 1; }", "Type error: expected boolean");
     assert_runtime_err("print input;", "Invalid integer input", "not_a_number");
     assert_runtime_err("fn inf(n) { return inf(n + 1); } print inf(0);",
                        "max call depth exceeded");
+}
+
+TEST("vm_int64_boundary_operations_without_overflow") {
+    const std::string src =
+        "let minv = -9223372036854775807 - 1;\n"
+        "let maxv = 9223372036854775807;\n"
+        "print (-1) - minv;\n"
+        "print minv + maxv;\n"
+        "print minv * 0;\n"
+        "print minv * 1;\n"
+        "print -(minv + 1);\n";
+    assert_all_modes(src, "9223372036854775807\n-1\n0\n-9223372036854775808\n9223372036854775807\n");
+}
+
+TEST("vm_loop_bounds_and_missing_halt_both_modes") {
+    for (auto mode : {cvm::DispatchMode::Switch, cvm::DispatchMode::Threaded}) {
+        cvm::Chunk bad_loop;
+        bad_loop.emit_op(cvm::OpCode::LOOP, 1);
+        bad_loop.emit_u16(4, 1); // ip == 3 after reading u16, so off (4) > ip (3)
+        bad_loop.emit_op(cvm::OpCode::HALT, 1);
+
+        cvm::VM vm(false, mode);
+        std::istringstream in;
+        std::ostringstream out;
+        ASSERT_THROWS_CONTAINS(vm.run(bad_loop, {}, in, out), "Invalid loop offset");
+
+        cvm::Chunk no_halt;
+        uint16_t idx = no_halt.add_constant(cvm::Value::from_int(42));
+        no_halt.emit_op(cvm::OpCode::CONST, 1);
+        no_halt.emit_u16(idx, 1);
+        no_halt.emit_op(cvm::OpCode::PRINT, 1);
+        std::ostringstream out2;
+        vm.run(no_halt, {}, in, out2);
+        ASSERT_EQ(out2.str(), std::string("42\n"));
+
+        cvm::Chunk empty;
+        std::ostringstream out3;
+        vm.run(empty, {}, in, out3);
+        ASSERT_EQ(out3.str(), std::string(""));
+    }
 }
 
 } // namespace

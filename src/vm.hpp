@@ -65,6 +65,47 @@ private:
     std::vector<Value> globals_;
     std::vector<CallFrame> frames_;
 
+    static bool checked_add(int64_t a, int64_t b, int64_t& out) {
+        if ((b > 0 && a > std::numeric_limits<int64_t>::max() - b) ||
+            (b < 0 && a < std::numeric_limits<int64_t>::min() - b)) {
+            return false;
+        }
+        out = a + b;
+        return true;
+    }
+
+    static bool checked_sub(int64_t a, int64_t b, int64_t& out) {
+        if ((b < 0 && a > std::numeric_limits<int64_t>::max() + b) ||
+            (b > 0 && a < std::numeric_limits<int64_t>::min() + b)) {
+            return false;
+        }
+        out = a - b;
+        return true;
+    }
+
+    static bool checked_mul(int64_t a, int64_t b, int64_t& out) {
+        if (a == 0 || b == 0) { out = 0; return true; }
+        if ((a == -1 && b == std::numeric_limits<int64_t>::min()) ||
+            (b == -1 && a == std::numeric_limits<int64_t>::min())) {
+            return false;
+        }
+        int64_t limit = ((a > 0) == (b > 0)) ? std::numeric_limits<int64_t>::max()
+                                             : std::numeric_limits<int64_t>::min();
+        if (a > 0) {
+            if (b > 0 ? (a > limit / b) : (b < limit / a)) return false;
+        } else {
+            if (a < limit / b) return false;
+        }
+        out = a * b;
+        return true;
+    }
+
+    static bool checked_neg(int64_t a, int64_t& out) {
+        if (a == std::numeric_limits<int64_t>::min()) return false;
+        out = -a;
+        return true;
+    }
+
     [[noreturn]] void runtime_error(const std::string& msg) const {
         std::ostringstream oss;
         oss << "Runtime error: " << msg << "\n";
@@ -113,6 +154,11 @@ private:
             if (!v.is_bool()) fail("Type error: expected boolean");
             return v.as_bool();
         };
+        auto bin_checked = [&](auto fn) {
+            int64_t b = pop_int(), a = pop_int(), res = 0;
+            if (!fn(a, b, res)) fail("Integer overflow");
+            stack_.push_back(Value::from_int(res));
+        };
 
         while (ip < code_len) {
             if (trace_) {
@@ -134,9 +180,9 @@ private:
                 case OpCode::GET_GLOBAL: stack_.push_back(globals_[read_u16()]); break;
                 case OpCode::SET_GLOBAL: globals_[read_u16()] = pop(); break;
 
-                case OpCode::ADD: { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_int(a + b)); break; }
-                case OpCode::SUB: { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_int(a - b)); break; }
-                case OpCode::MUL: { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_int(a * b)); break; }
+                case OpCode::ADD: bin_checked(checked_add); break;
+                case OpCode::SUB: bin_checked(checked_sub); break;
+                case OpCode::MUL: bin_checked(checked_mul); break;
                 case OpCode::DIV: {
                     int64_t b = pop_int(), a = pop_int();
                     if (b == 0) fail("Division by zero");
@@ -151,7 +197,12 @@ private:
                     stack_.push_back(Value::from_int(a % b));
                     break;
                 }
-                case OpCode::NEG: { stack_.push_back(Value::from_int(-pop_int())); break; }
+                case OpCode::NEG: {
+                    int64_t res = 0;
+                    if (!checked_neg(pop_int(), res)) fail("Integer overflow");
+                    stack_.push_back(Value::from_int(res));
+                    break;
+                }
                 case OpCode::NOT: { stack_.push_back(Value::from_bool(!pop_bool())); break; }
 
                 case OpCode::EQ:  { Value b = pop(), a = pop(); stack_.push_back(Value::from_bool(a == b)); break; }
@@ -163,7 +214,12 @@ private:
 
                 case OpCode::JMP:          ip += read_u16(); break;
                 case OpCode::JMP_IF_FALSE: { uint16_t off = read_u16(); if (!pop_bool()) ip += off; break; }
-                case OpCode::LOOP:         ip -= read_u16(); break;
+                case OpCode::LOOP: {
+                    uint16_t off = read_u16();
+                    if (off > ip) fail("Invalid loop offset");
+                    ip -= off;
+                    break;
+                }
 
                 case OpCode::CALL: {
                     uint16_t fn_id = read_u16();
@@ -257,10 +313,18 @@ private:
             if (!v.is_bool()) fail("Type error: expected boolean");
             return v.as_bool();
         };
+        auto bin_checked = [&](auto fn) {
+            int64_t b = pop_int(), a = pop_int(), res = 0;
+            if (!fn(a, b, res)) fail("Integer overflow");
+            stack_.push_back(Value::from_int(res));
+        };
 
-#define DISPATCH() goto *dispatch_table[code[ip++]]
+#define DISPATCH()                        \
+    do {                                  \
+        if (ip >= code_len) return;       \
+        goto *dispatch_table[code[ip++]]; \
+    } while (0)
 
-        if (code_len == 0) return;
         DISPATCH();
 
         L_CONST:      stack_.push_back(consts[read_u16()]); DISPATCH();
@@ -273,9 +337,9 @@ private:
         L_GET_GLOBAL: stack_.push_back(globals_[read_u16()]); DISPATCH();
         L_SET_GLOBAL: globals_[read_u16()] = pop(); DISPATCH();
 
-        L_ADD: { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_int(a + b)); DISPATCH(); }
-        L_SUB: { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_int(a - b)); DISPATCH(); }
-        L_MUL: { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_int(a * b)); DISPATCH(); }
+        L_ADD: bin_checked(checked_add); DISPATCH();
+        L_SUB: bin_checked(checked_sub); DISPATCH();
+        L_MUL: bin_checked(checked_mul); DISPATCH();
         L_DIV: {
             int64_t b = pop_int(), a = pop_int();
             if (b == 0) fail("Division by zero");
@@ -290,7 +354,12 @@ private:
             stack_.push_back(Value::from_int(a % b));
             DISPATCH();
         }
-        L_NEG: { stack_.push_back(Value::from_int(-pop_int())); DISPATCH(); }
+        L_NEG: {
+            int64_t res = 0;
+            if (!checked_neg(pop_int(), res)) fail("Integer overflow");
+            stack_.push_back(Value::from_int(res));
+            DISPATCH();
+        }
         L_NOT: { stack_.push_back(Value::from_bool(!pop_bool())); DISPATCH(); }
 
         L_EQ:  { Value b = pop(), a = pop(); stack_.push_back(Value::from_bool(a == b)); DISPATCH(); }
@@ -302,7 +371,12 @@ private:
 
         L_JMP:          ip += read_u16(); DISPATCH();
         L_JMP_IF_FALSE: { uint16_t off = read_u16(); if (!pop_bool()) ip += off; DISPATCH(); }
-        L_LOOP:         ip -= read_u16(); DISPATCH();
+        L_LOOP: {
+            uint16_t off = read_u16();
+            if (off > ip) fail("Invalid loop offset");
+            ip -= off;
+            DISPATCH();
+        }
 
         L_CALL: {
             uint16_t fn_id = read_u16();

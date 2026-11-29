@@ -123,9 +123,10 @@ static int run_repl(CliFlags flags) {
             if (line.empty()) continue;
         }
 
-        for (char c : line) {
-            if (c == '{') ++brace_depth;
-            else if (c == '}') --brace_depth;
+        for (size_t i = 0; i < line.size(); ++i) {
+            if (line[i] == '/' && i + 1 < line.size() && line[i + 1] == '/') break;
+            if (line[i] == '{') ++brace_depth;
+            else if (line[i] == '}' && brace_depth > 0) --brace_depth;
         }
         buffer += line + "\n";
         if (brace_depth > 0) continue;
