@@ -10,6 +10,8 @@ namespace cvm {
 
 class Parser {
 public:
+    static constexpr int MAX_PARSE_DEPTH = 512;
+
     explicit Parser(const std::vector<Token>& tokens) : tokens_(tokens) {}
 
     std::vector<StmtPtr> parse() {
@@ -21,8 +23,20 @@ public:
     }
 
 private:
+    struct DepthGuard {
+        int& depth;
+        DepthGuard(int& d, const Token& tok, const Parser& p) : depth(d) {
+            if (++depth > MAX_PARSE_DEPTH) {
+                --depth;
+                p.error(tok, "Maximum nesting depth exceeded");
+            }
+        }
+        ~DepthGuard() { --depth; }
+    };
+
     const std::vector<Token>& tokens_;
     size_t current_ = 0;
+    int depth_ = 0;
 
     const Token& peek() const { return tokens_[current_]; }
     const Token& peek_next() const {
@@ -55,6 +69,7 @@ private:
     }
 
     StmtPtr parse_stmt() {
+        DepthGuard guard(depth_, peek(), *this);
         if (match(TokenKind::Fn))     return parse_fn_decl();
         if (match(TokenKind::Let))    return parse_let();
         if (match(TokenKind::Return)) return parse_return();
@@ -162,7 +177,10 @@ private:
         return std::make_unique<Stmt>(Stmt{line, ExprStmt{std::move(expr)}});
     }
 
-    ExprPtr parse_expr() { return parse_equality(); }
+    ExprPtr parse_expr() {
+        DepthGuard guard(depth_, peek(), *this);
+        return parse_equality();
+    }
 
     ExprPtr parse_equality() {
         ExprPtr expr = parse_comparison();
@@ -208,6 +226,7 @@ private:
     ExprPtr parse_unary() {
         if (match(TokenKind::Minus) || match(TokenKind::Bang)) {
             Token op = previous();
+            DepthGuard guard(depth_, op, *this);
             ExprPtr right = parse_unary();
             return std::make_unique<Expr>(Expr{op.line, UnaryExpr{op.kind, std::move(right)}});
         }

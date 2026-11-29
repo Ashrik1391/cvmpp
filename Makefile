@@ -1,6 +1,6 @@
 CXX      := clang++
 CXXFLAGS := -std=c++20 -Wall -Wextra -Wpedantic
-DEBUG    := -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
+DEBUG    := -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 RELEASE  := -O3 -DNDEBUG
 
 TARGET   := cvm

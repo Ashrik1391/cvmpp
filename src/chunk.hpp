@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace cvm {
@@ -31,6 +32,14 @@ struct Value {
         return kind == o.kind && payload == o.payload;
     }
     constexpr bool operator!=(const Value& o) const { return !(*this == o); }
+};
+
+struct ValueHash {
+    size_t operator()(const Value& v) const noexcept {
+        size_t h1 = std::hash<uint8_t>{}(static_cast<uint8_t>(v.kind));
+        size_t h2 = std::hash<int64_t>{}(v.payload);
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+    }
 };
 
 inline std::ostream& operator<<(std::ostream& os, const Value& v) {
@@ -95,6 +104,10 @@ struct Chunk {
     std::vector<int> lines;
     std::vector<Value> constants;
     std::vector<std::string> global_names;
+    std::unordered_map<Value, uint16_t, ValueHash> const_cache_;
+    size_t indexed_consts_ = 0;
+    std::unordered_map<std::string, uint16_t> global_cache_;
+    size_t indexed_globals_ = 0;
 
     void emit_u8(uint8_t byte, int line) {
         code.push_back(byte);
@@ -110,28 +123,56 @@ struct Chunk {
         emit_u8(static_cast<uint8_t>(val & 0xFF), line);
     }
 
+    void sync_const_cache() {
+        if (constants.size() < indexed_consts_) {
+            const_cache_.clear();
+            indexed_consts_ = 0;
+        }
+        for (; indexed_consts_ < constants.size(); ++indexed_consts_) {
+            const_cache_.emplace(constants[indexed_consts_], static_cast<uint16_t>(indexed_consts_));
+        }
+    }
+
+    void sync_global_cache() {
+        if (global_names.size() < indexed_globals_) {
+            global_cache_.clear();
+            indexed_globals_ = 0;
+        }
+        for (; indexed_globals_ < global_names.size(); ++indexed_globals_) {
+            global_cache_.emplace(global_names[indexed_globals_], static_cast<uint16_t>(indexed_globals_));
+        }
+    }
+
     uint16_t add_constant(Value v, bool dedup = true) {
         if (dedup) {
-            for (size_t i = 0; i < constants.size(); ++i) {
-                if (constants[i] == v) return static_cast<uint16_t>(i);
-            }
+            sync_const_cache();
+            auto it = const_cache_.find(v);
+            if (it != const_cache_.end()) return it->second;
         }
         if (constants.size() >= UINT16_MAX) {
             throw std::runtime_error("Constant pool overflow (>65535)");
         }
+        uint16_t idx = static_cast<uint16_t>(constants.size());
         constants.push_back(v);
-        return static_cast<uint16_t>(constants.size() - 1);
+        if (dedup) {
+            const_cache_.emplace(v, idx);
+            indexed_consts_ = constants.size();
+        }
+        return idx;
     }
 
     uint16_t add_global(const std::string& name) {
-        for (size_t i = 0; i < global_names.size(); ++i) {
-            if (global_names[i] == name) return static_cast<uint16_t>(i);
-        }
+        sync_global_cache();
+        auto it = global_cache_.find(name);
+        if (it != global_cache_.end()) return it->second;
         if (global_names.size() >= UINT16_MAX) {
             throw std::runtime_error("Global variable limit overflow");
         }
+        uint16_t slot = static_cast<uint16_t>(global_names.size());
         global_names.push_back(name);
-        return static_cast<uint16_t>(global_names.size() - 1);
+        global_cache_.emplace(global_names.back(), slot);
+        indexed_globals_ = global_names.size();
+        return slot;
     }
 
     size_t emit_jump(OpCode op, int line) {

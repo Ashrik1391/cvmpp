@@ -166,7 +166,12 @@ int main(int argc, char** argv) {
         else if (arg == "--trace")             flags.trace_vm = true;
         else if (arg == "--no-opt")            flags.enable_opt = false;
         else if (arg == "--bench")             flags.bench = true;
-        else if (arg == "--dispatch=threaded") flags.dispatch = cvm::DispatchMode::Threaded;
+        else if (arg == "--dispatch=threaded") {
+#if !defined(__GNUC__) && !defined(__clang__)
+            std::cerr << "Warning: threaded dispatch unsupported on this compiler; using switch\n";
+#endif
+            flags.dispatch = cvm::DispatchMode::Threaded;
+        }
         else if (arg == "--dispatch=switch")   flags.dispatch = cvm::DispatchMode::Switch;
         else if (arg == "-h" || arg == "--help") {
             print_usage(argv[0]);

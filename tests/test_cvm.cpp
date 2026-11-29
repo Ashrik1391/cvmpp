@@ -230,6 +230,9 @@ TEST("parser_errors") {
     ASSERT_THROWS_CONTAINS(parse_src("if (true { print 1; }"), "Expected ')'");
     ASSERT_THROWS_CONTAINS(parse_src("{ print 1;"), "Expected '}'");
     ASSERT_THROWS_CONTAINS(parse_src("let x = ;"), "Expected expression");
+
+    std::string deep = std::string(600, '(') + "1" + std::string(600, ')') + ";";
+    ASSERT_THROWS_CONTAINS(parse_src(deep), "Maximum nesting depth exceeded");
 }
 
 // ============================================================================
@@ -366,6 +369,11 @@ TEST("optimizer_peephole_unreachable_and_pure_pop") {
         ASSERT_TRUE(op != cvm::OpCode::PRINT);
         off += cvm::opcode_size(op);
     }
+
+    // Unreferenced constants (123 in entry, 999 in f) should be compacted away
+    ASSERT_EQ(entry.constants.size(), size_t{0});
+    ASSERT_EQ(fn_chunk.constants.size(), size_t{1});
+    ASSERT_EQ(fn_chunk.constants[0].as_int(), int64_t{7});
 
     assert_all_modes(src, "7\n");
 }
@@ -506,6 +514,8 @@ TEST("vm_repl_incremental_state") {
     ASSERT_EQ(eval_line("inc(x);"), std::string("11\n"));
     ASSERT_EQ(eval_line("x = inc(x);"), std::string(""));
     ASSERT_EQ(eval_line("x;"), std::string("11\n"));
+    ASSERT_EQ(eval_line("let x = 99;"), std::string(""));
+    ASSERT_EQ(eval_line("x;"), std::string("99\n"));
 }
 
 TEST("vm_trace_and_disassemble_output") {
@@ -533,6 +543,7 @@ TEST("compile_errors") {
     ASSERT_THROWS_CONTAINS(compile_src("return 1;"), "outside a function");
     ASSERT_THROWS_CONTAINS(compile_src("print missing;"), "undeclared variable 'missing'");
     ASSERT_THROWS_CONTAINS(compile_src("missing = 1;"), "undeclared variable 'missing'");
+    ASSERT_THROWS_CONTAINS(compile_src("let a = 1; let a = 2;"), "duplicate global variable 'a'");
     ASSERT_THROWS_CONTAINS(compile_src("{ let a = 1; let a = 2; }"), "already declared in this scope");
     ASSERT_THROWS_CONTAINS(compile_src("nope(1);"), "undefined function 'nope'");
     ASSERT_THROWS_CONTAINS(compile_src("fn f(a, b) { return a + b; } print f(1);"),
@@ -612,6 +623,68 @@ TEST("vm_loop_bounds_and_missing_halt_both_modes") {
         std::ostringstream out3;
         vm.run(empty, {}, in, out3);
         ASSERT_EQ(out3.str(), std::string(""));
+    }
+}
+
+TEST("vm_operand_and_jump_bounds_checks_both_modes") {
+    for (auto mode : {cvm::DispatchMode::Switch, cvm::DispatchMode::Threaded}) {
+        auto expect_err = [&](const cvm::Chunk& c, std::string_view substr) {
+            cvm::VM vm(false, mode);
+            std::istringstream in;
+            std::ostringstream out;
+            ASSERT_THROWS_CONTAINS(vm.run(c, {}, in, out), substr);
+        };
+
+        {
+            cvm::Chunk c;
+            c.emit_op(cvm::OpCode::CONST, 1);
+            c.emit_u16(0, 1);
+            expect_err(c, "Constant index out of bounds");
+        }
+        {
+            cvm::Chunk c;
+            c.emit_op(cvm::OpCode::GET_LOCAL, 1);
+            c.emit_u16(0, 1);
+            expect_err(c, "Local slot out of bounds");
+        }
+        {
+            cvm::Chunk c;
+            c.emit_op(cvm::OpCode::TRUE, 1);
+            c.emit_op(cvm::OpCode::SET_LOCAL, 1);
+            c.emit_u16(0, 1);
+            expect_err(c, "Local slot out of bounds");
+        }
+        {
+            cvm::Chunk c;
+            c.emit_op(cvm::OpCode::GET_GLOBAL, 1);
+            c.emit_u16(0, 1);
+            expect_err(c, "Global slot out of bounds");
+        }
+        {
+            cvm::Chunk c;
+            c.emit_op(cvm::OpCode::TRUE, 1);
+            c.emit_op(cvm::OpCode::SET_GLOBAL, 1);
+            c.emit_u16(0, 1);
+            expect_err(c, "Global slot out of bounds");
+        }
+        {
+            cvm::Chunk c;
+            c.emit_op(cvm::OpCode::JMP, 1);
+            c.emit_u16(10, 1);
+            expect_err(c, "Jump target out of bounds");
+        }
+        {
+            cvm::Chunk c;
+            c.emit_op(cvm::OpCode::FALSE, 1);
+            c.emit_op(cvm::OpCode::JMP_IF_FALSE, 1);
+            c.emit_u16(10, 1);
+            expect_err(c, "Jump target out of bounds");
+        }
+        {
+            cvm::Chunk c;
+            c.emit_u8(255, 1);
+            expect_err(c, "Unknown opcode");
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.20)
 project(cvmpp VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -14,7 +14,7 @@ else()
     target_compile_options(cvm_compile_options INTERFACE -Wall -Wextra -Wpedantic)
     if(CVM_ENABLE_SANITIZERS)
         target_compile_options(cvm_compile_options INTERFACE
-            -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer)
+            -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
         target_link_options(cvm_compile_options INTERFACE -fsanitize=address,undefined)
     endif()
 endif()

@@ -7,7 +7,7 @@ A compact, header-only C++20 stack-based bytecode compiler and virtual machine w
 - **Lexing & Recursive-Descent Parsing** into a `std::variant`-based AST ([lexer.hpp](src/lexer.hpp), [parser.hpp](src/parser.hpp), [ast.hpp](src/ast.hpp))
 - **Two-Stage Optimizer** ([optimizer.hpp](src/optimizer.hpp)):
   - **AST pass**: overflow-safe 64-bit integer and boolean constant folding, plus dead `if`/`while` branch elimination
-  - **Bytecode peephole pass** (up to 8 fixpoint iterations): negation fusion (`GT+NOT -> LE`, `LT+NOT -> GE`, `EQ+NOT -> NEQ`, `NOT+NOT` elimination), pure-push + `POP` removal, unreachable code elimination after `RET`/`JMP`/`HALT`, jump target remapping, and constant-pool deduplication
+  - **Bytecode peephole pass** (up to 8 fixpoint iterations): negation fusion (`GT+NOT -> LE`, `LT+NOT -> GE`, `EQ+NOT -> NEQ`, `NOT+NOT` elimination), pure-push + `POP` removal, unreachable code elimination after `RET`/`JMP`/`HALT`, jump target remapping, and unreferenced constant compaction (with hash-indexed constant-pool deduplication during codegen)
 - **Stack VM** ([vm.hpp](src/vm.hpp)):
   - Tagged `Value` representation (`nil`, 64-bit signed `int`, `bool`)
   - First-order functions with call frames (`MAX_CALL_DEPTH = 1024`)
@@ -63,7 +63,7 @@ Running `./cvm` with no file argument starts the interactive REPL.
 | `--disasm` | Print compiled bytecode disassembly for all functions and top-level chunk |
 | `--trace` | Trace VM stack and instructions during execution (uses switch loop) |
 | `--no-opt` | Disable AST constant folding, constant deduplication, and bytecode peephole pass |
-| `--dispatch=threaded` | Use computed-`goto` VM dispatch (default on GCC/Clang) |
+| `--dispatch=threaded` | Use computed-`goto` VM dispatch (default on GCC/Clang; falls back to `switch` with a warning on other compilers) |
 | `--dispatch=switch` | Use standard `switch`-case VM dispatch |
 | `--bench` | Print VM execution time in milliseconds to `stderr` |
 | `-h`, `--help` | Show help message |
@@ -96,6 +96,11 @@ echo 10 | ./cvm examples/sum.cvm
 ## Language Grammar
 
 Comments begin with `//` and extend to the end of the line. Integer literals are signed 64-bit integers (`int64_t`), and identifiers match `[A-Za-z_][A-Za-z0-9_]*`.
+
+Notes on language semantics:
+- `INT64_MIN` (`-9223372036854775808`) cannot be written as a single literal because unary `-` is applied after lexing an unsigned literal capped at `INT64_MAX`; construct it as `-9223372036854775807 - 1`.
+- `input` reads a signed 64-bit integer from `stdin`.
+- Top-level `let` rejects duplicate declarations in source files, while allowing rebinding across interactive REPL inputs; block-scoped `let` always rejects duplicates in the same scope.
 
 ```ebnf
 program     := stmt* EOF ;
@@ -152,12 +157,12 @@ Multi-byte `u16` operands are encoded in big-endian order.
 | `SET_LOCAL` | `0x06` | `OP_SET_LOCAL` | 3 B | `u16 slot` | `v ->`; stores `stack[base + slot] = v` |
 | `GET_GLOBAL` | `0x07` | `OP_GET_GLOBAL` | 3 B | `u16 slot` | `-> globals[slot]` |
 | `SET_GLOBAL` | `0x08` | `OP_SET_GLOBAL` | 3 B | `u16 slot` | `v ->`; stores `globals[slot] = v` |
-| `ADD` | `0x09` | `OP_ADD` | 1 B | — | `a, b -> a + b` (int) |
-| `SUB` | `0x0A` | `OP_SUB` | 1 B | — | `a, b -> a - b` (int) |
-| `MUL` | `0x0B` | `OP_MUL` | 1 B | — | `a, b -> a * b` (int) |
+| `ADD` | `0x09` | `OP_ADD` | 1 B | — | `a, b -> a + b` (int; traps signed overflow) |
+| `SUB` | `0x0A` | `OP_SUB` | 1 B | — | `a, b -> a - b` (int; traps signed overflow) |
+| `MUL` | `0x0B` | `OP_MUL` | 1 B | — | `a, b -> a * b` (int; traps signed overflow) |
 | `DIV` | `0x0C` | `OP_DIV` | 1 B | — | `a, b -> a / b` (int; traps `/ 0` and `INT64_MIN / -1`) |
 | `MOD` | `0x0D` | `OP_MOD` | 1 B | — | `a, b -> a % b` (int; traps `% 0` and `INT64_MIN % -1`) |
-| `NEG` | `0x0E` | `OP_NEG` | 1 B | — | `a -> -a` (int) |
+| `NEG` | `0x0E` | `OP_NEG` | 1 B | — | `a -> -a` (int; traps `-INT64_MIN` overflow) |
 | `NOT` | `0x0F` | `OP_NOT` | 1 B | — | `a -> !a` (bool) |
 | `EQ` | `0x10` | `OP_EQ` | 1 B | — | `a, b -> a == b` (any `Value`, kind + payload) |
 | `NEQ` | `0x11` | `OP_NEQ` | 1 B | — | `a, b -> a != b` (any `Value`, kind + payload) |

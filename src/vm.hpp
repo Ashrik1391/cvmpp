@@ -129,7 +129,13 @@ private:
         const uint8_t* code = frame->chunk->code.data();
         size_t code_len = frame->chunk->code.size();
         const Value* consts = frame->chunk->constants.data();
+        size_t const_len = frame->chunk->constants.size();
         size_t ip = frame->ip;
+
+        auto finish = [&]() {
+            frames_.clear();
+            stack_.clear();
+        };
 
         auto fail = [&](const std::string& msg) { frame->ip = ip; runtime_error(msg); };
         auto read_u16 = [&]() -> uint16_t {
@@ -170,15 +176,41 @@ private:
 
             auto op = static_cast<OpCode>(code[ip++]);
             switch (op) {
-                case OpCode::CONST:      stack_.push_back(consts[read_u16()]); break;
+                case OpCode::CONST: {
+                    uint16_t idx = read_u16();
+                    if (idx >= const_len) fail("Constant index out of bounds");
+                    stack_.push_back(consts[idx]);
+                    break;
+                }
                 case OpCode::TRUE:       stack_.push_back(Value::from_bool(true)); break;
                 case OpCode::FALSE:      stack_.push_back(Value::from_bool(false)); break;
                 case OpCode::NIL:        stack_.push_back(Value::nil()); break;
                 case OpCode::POP:        (void)pop(); break;
-                case OpCode::GET_LOCAL:  stack_.push_back(stack_[frame->base + read_u16()]); break;
-                case OpCode::SET_LOCAL:  { uint16_t s = read_u16(); stack_[frame->base + s] = pop(); break; }
-                case OpCode::GET_GLOBAL: stack_.push_back(globals_[read_u16()]); break;
-                case OpCode::SET_GLOBAL: globals_[read_u16()] = pop(); break;
+                case OpCode::GET_LOCAL: {
+                    uint16_t s = read_u16();
+                    if (frame->base + s >= stack_.size()) fail("Local slot out of bounds");
+                    stack_.push_back(stack_[frame->base + s]);
+                    break;
+                }
+                case OpCode::SET_LOCAL: {
+                    uint16_t s = read_u16();
+                    Value val = pop();
+                    if (frame->base + s >= stack_.size()) fail("Local slot out of bounds");
+                    stack_[frame->base + s] = val;
+                    break;
+                }
+                case OpCode::GET_GLOBAL: {
+                    uint16_t s = read_u16();
+                    if (s >= globals_.size()) fail("Global slot out of bounds");
+                    stack_.push_back(globals_[s]);
+                    break;
+                }
+                case OpCode::SET_GLOBAL: {
+                    uint16_t s = read_u16();
+                    if (s >= globals_.size()) fail("Global slot out of bounds");
+                    globals_[s] = pop();
+                    break;
+                }
 
                 case OpCode::ADD: bin_checked(checked_add); break;
                 case OpCode::SUB: bin_checked(checked_sub); break;
@@ -212,8 +244,19 @@ private:
                 case OpCode::GT:  { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_bool(a > b)); break; }
                 case OpCode::GE:  { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_bool(a >= b)); break; }
 
-                case OpCode::JMP:          ip += read_u16(); break;
-                case OpCode::JMP_IF_FALSE: { uint16_t off = read_u16(); if (!pop_bool()) ip += off; break; }
+                case OpCode::JMP: {
+                    uint16_t off = read_u16();
+                    if (off > code_len - ip) fail("Jump target out of bounds");
+                    ip += off;
+                    break;
+                }
+                case OpCode::JMP_IF_FALSE: {
+                    uint16_t off = read_u16();
+                    bool cond = pop_bool();
+                    if (off > code_len - ip) fail("Jump target out of bounds");
+                    if (!cond) ip += off;
+                    break;
+                }
                 case OpCode::LOOP: {
                     uint16_t off = read_u16();
                     if (off > ip) fail("Invalid loop offset");
@@ -234,6 +277,7 @@ private:
                     code = frame->chunk->code.data();
                     code_len = frame->chunk->code.size();
                     consts = frame->chunk->constants.data();
+                    const_len = frame->chunk->constants.size();
                     ip = 0;
                     break;
                 }
@@ -241,13 +285,14 @@ private:
                     Value result = pop();
                     size_t old_base = frame->base;
                     frames_.pop_back();
-                    if (frames_.empty()) return;
+                    if (frames_.empty()) { finish(); return; }
                     stack_.resize(old_base);
                     stack_.push_back(result);
                     frame = &frames_.back();
                     code = frame->chunk->code.data();
                     code_len = frame->chunk->code.size();
                     consts = frame->chunk->constants.data();
+                    const_len = frame->chunk->constants.size();
                     ip = frame->ip;
                     break;
                 }
@@ -258,9 +303,11 @@ private:
                     break;
                 }
                 case OpCode::PRINT: out << pop() << "\n"; break;
-                case OpCode::HALT:  return;
+                case OpCode::HALT:  finish(); return;
+                default:            fail("Unknown opcode");
             }
         }
+        finish();
     }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -288,7 +335,13 @@ private:
         const uint8_t* code = frame->chunk->code.data();
         size_t code_len = frame->chunk->code.size();
         const Value* consts = frame->chunk->constants.data();
+        size_t const_len = frame->chunk->constants.size();
         size_t ip = frame->ip;
+
+        auto finish = [&]() {
+            frames_.clear();
+            stack_.clear();
+        };
 
         auto fail = [&](const std::string& msg) { frame->ip = ip; runtime_error(msg); };
         auto read_u16 = [&]() -> uint16_t {
@@ -319,23 +372,53 @@ private:
             stack_.push_back(Value::from_int(res));
         };
 
-#define DISPATCH()                        \
-    do {                                  \
-        if (ip >= code_len) return;       \
-        goto *dispatch_table[code[ip++]]; \
+#define DISPATCH()                                                                \
+    do {                                                                          \
+        if (ip >= code_len) { finish(); return; }                                 \
+        uint8_t cvm_op_ = code[ip++];                                             \
+        if (cvm_op_ >= sizeof(dispatch_table) / sizeof(dispatch_table[0])) {      \
+            fail("Unknown opcode");                                               \
+        }                                                                         \
+        goto *dispatch_table[cvm_op_];                                            \
     } while (0)
 
         DISPATCH();
 
-        L_CONST:      stack_.push_back(consts[read_u16()]); DISPATCH();
+        L_CONST: {
+            uint16_t idx = read_u16();
+            if (idx >= const_len) fail("Constant index out of bounds");
+            stack_.push_back(consts[idx]);
+            DISPATCH();
+        }
         L_TRUE:       stack_.push_back(Value::from_bool(true)); DISPATCH();
         L_FALSE:      stack_.push_back(Value::from_bool(false)); DISPATCH();
         L_NIL:        stack_.push_back(Value::nil()); DISPATCH();
         L_POP:        (void)pop(); DISPATCH();
-        L_GET_LOCAL:  stack_.push_back(stack_[frame->base + read_u16()]); DISPATCH();
-        L_SET_LOCAL:  { uint16_t s = read_u16(); stack_[frame->base + s] = pop(); DISPATCH(); }
-        L_GET_GLOBAL: stack_.push_back(globals_[read_u16()]); DISPATCH();
-        L_SET_GLOBAL: globals_[read_u16()] = pop(); DISPATCH();
+        L_GET_LOCAL: {
+            uint16_t s = read_u16();
+            if (frame->base + s >= stack_.size()) fail("Local slot out of bounds");
+            stack_.push_back(stack_[frame->base + s]);
+            DISPATCH();
+        }
+        L_SET_LOCAL: {
+            uint16_t s = read_u16();
+            Value val = pop();
+            if (frame->base + s >= stack_.size()) fail("Local slot out of bounds");
+            stack_[frame->base + s] = val;
+            DISPATCH();
+        }
+        L_GET_GLOBAL: {
+            uint16_t s = read_u16();
+            if (s >= globals_.size()) fail("Global slot out of bounds");
+            stack_.push_back(globals_[s]);
+            DISPATCH();
+        }
+        L_SET_GLOBAL: {
+            uint16_t s = read_u16();
+            if (s >= globals_.size()) fail("Global slot out of bounds");
+            globals_[s] = pop();
+            DISPATCH();
+        }
 
         L_ADD: bin_checked(checked_add); DISPATCH();
         L_SUB: bin_checked(checked_sub); DISPATCH();
@@ -369,8 +452,19 @@ private:
         L_GT:  { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_bool(a > b)); DISPATCH(); }
         L_GE:  { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_bool(a >= b)); DISPATCH(); }
 
-        L_JMP:          ip += read_u16(); DISPATCH();
-        L_JMP_IF_FALSE: { uint16_t off = read_u16(); if (!pop_bool()) ip += off; DISPATCH(); }
+        L_JMP: {
+            uint16_t off = read_u16();
+            if (off > code_len - ip) fail("Jump target out of bounds");
+            ip += off;
+            DISPATCH();
+        }
+        L_JMP_IF_FALSE: {
+            uint16_t off = read_u16();
+            bool cond = pop_bool();
+            if (off > code_len - ip) fail("Jump target out of bounds");
+            if (!cond) ip += off;
+            DISPATCH();
+        }
         L_LOOP: {
             uint16_t off = read_u16();
             if (off > ip) fail("Invalid loop offset");
@@ -391,6 +485,7 @@ private:
             code = frame->chunk->code.data();
             code_len = frame->chunk->code.size();
             consts = frame->chunk->constants.data();
+            const_len = frame->chunk->constants.size();
             ip = 0;
             DISPATCH();
         }
@@ -398,13 +493,14 @@ private:
             Value result = pop();
             size_t old_base = frame->base;
             frames_.pop_back();
-            if (frames_.empty()) return;
+            if (frames_.empty()) { finish(); return; }
             stack_.resize(old_base);
             stack_.push_back(result);
             frame = &frames_.back();
             code = frame->chunk->code.data();
             code_len = frame->chunk->code.size();
             consts = frame->chunk->constants.data();
+            const_len = frame->chunk->constants.size();
             ip = frame->ip;
             DISPATCH();
         }
@@ -415,7 +511,7 @@ private:
             DISPATCH();
         }
         L_PRINT: out << pop() << "\n"; DISPATCH();
-        L_HALT:  return;
+        L_HALT:  finish(); return;
 
 #undef DISPATCH
     }

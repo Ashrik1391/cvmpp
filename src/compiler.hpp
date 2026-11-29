@@ -25,6 +25,7 @@ public:
         ctx.enable_opt = enable_opt;
 
         std::unordered_set<std::string> defined_in_unit;
+        std::unordered_set<std::string> globals_in_unit;
         for (const auto& s : stmts) {
             if (auto* fn = std::get_if<FnDeclStmt>(&s->node)) {
                 if (!defined_in_unit.insert(fn->name).second) {
@@ -45,6 +46,11 @@ public:
                     ctx.functions.push_back(Function{fn->name, static_cast<uint8_t>(fn->params.size()), Chunk{}});
                 }
             } else if (auto* l = std::get_if<LetStmt>(&s->node)) {
+                if (!globals_in_unit.insert(l->name).second ||
+                    (!repl_print_expr && ctx.globals.count(l->name))) {
+                    throw std::runtime_error("[line " + std::to_string(s->line) +
+                                             "] Compile error: duplicate global variable '" + l->name + "'");
+                }
                 register_global(l->name, ctx);
             }
         }

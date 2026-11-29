@@ -256,6 +256,47 @@ inline bool peephole_pass(Chunk& chunk) {
     return changed;
 }
 
+inline void compact_constants(Chunk& chunk) {
+    if (chunk.constants.empty() || chunk.code.empty()) return;
+
+    std::vector<bool> used(chunk.constants.size(), false);
+    for (size_t off = 0; off < chunk.code.size();) {
+        auto op = static_cast<OpCode>(chunk.code[off]);
+        if (op == OpCode::CONST) {
+            uint16_t idx = chunk.read_u16(off + 1);
+            if (idx < used.size()) used[idx] = true;
+        }
+        off += opcode_size(op);
+    }
+
+    std::vector<uint16_t> remap(chunk.constants.size(), 0);
+    std::vector<Value> compacted;
+    compacted.reserve(chunk.constants.size());
+    for (size_t i = 0; i < chunk.constants.size(); ++i) {
+        if (used[i]) {
+            remap[i] = static_cast<uint16_t>(compacted.size());
+            compacted.push_back(chunk.constants[i]);
+        }
+    }
+    if (compacted.size() == chunk.constants.size()) return;
+
+    for (size_t off = 0; off < chunk.code.size();) {
+        auto op = static_cast<OpCode>(chunk.code[off]);
+        if (op == OpCode::CONST) {
+            uint16_t idx = chunk.read_u16(off + 1);
+            if (idx < remap.size()) {
+                uint16_t new_idx = remap[idx];
+                chunk.code[off + 1] = static_cast<uint8_t>((new_idx >> 8) & 0xFF);
+                chunk.code[off + 2] = static_cast<uint8_t>(new_idx & 0xFF);
+            }
+        }
+        off += opcode_size(op);
+    }
+    chunk.constants = std::move(compacted);
+    chunk.const_cache_.clear();
+    chunk.indexed_consts_ = 0;
+}
+
 } // namespace detail
 
 inline void optimize_ast(std::vector<StmtPtr>& program) {
@@ -266,6 +307,7 @@ inline void optimize_chunk(Chunk& chunk) {
     for (int iter = 0; iter < 8; ++iter) {
         if (!detail::peephole_pass(chunk)) break;
     }
+    detail::compact_constants(chunk);
 }
 
 } // namespace cvm
