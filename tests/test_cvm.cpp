@@ -1,0 +1,560 @@
+#include "../src/compiler.hpp"
+#include "../src/lexer.hpp"
+#include "../src/optimizer.hpp"
+#include "../src/parser.hpp"
+#include "../src/vm.hpp"
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+struct TestCase {
+    std::string name;
+    std::function<void()> fn;
+};
+
+std::vector<TestCase>& registry() {
+    static std::vector<TestCase> tests;
+    return tests;
+}
+
+struct TestRegistrar {
+    TestRegistrar(const char* name, std::function<void()> fn) {
+        registry().push_back(TestCase{name, std::move(fn)});
+    }
+};
+
+#define CVM_CONCAT_IMPL(a, b) a##b
+#define CVM_CONCAT(a, b) CVM_CONCAT_IMPL(a, b)
+#define TEST(name)                                                               \
+    static void CVM_CONCAT(test_fn_, __LINE__)();                                \
+    static TestRegistrar CVM_CONCAT(test_reg_, __LINE__)(                        \
+        name, CVM_CONCAT(test_fn_, __LINE__));                                   \
+    static void CVM_CONCAT(test_fn_, __LINE__)()
+
+[[noreturn]] void fail_test(const std::string& msg, const char* file, int line) {
+    std::ostringstream oss;
+    oss << file << ":" << line << ": " << msg;
+    throw std::runtime_error(oss.str());
+}
+
+#define ASSERT_TRUE(cond)                                                        \
+    do {                                                                         \
+        if (!(cond)) fail_test("Assertion failed: " #cond, __FILE__, __LINE__);  \
+    } while (0)
+
+#define ASSERT_FALSE(cond) ASSERT_TRUE(!(cond))
+
+#define ASSERT_EQ(actual, expected)                                              \
+    do {                                                                         \
+        auto&& cvm_act_ = (actual);                                              \
+        auto&& cvm_exp_ = (expected);                                            \
+        if (!(cvm_act_ == cvm_exp_)) {                                           \
+            std::ostringstream cvm_oss_;                                         \
+            cvm_oss_ << "Expected (" << #actual << ") == (" << #expected         \
+                     << "), got [" << cvm_act_ << "] vs [" << cvm_exp_ << "]";   \
+            fail_test(cvm_oss_.str(), __FILE__, __LINE__);                       \
+        }                                                                        \
+    } while (0)
+
+#define ASSERT_THROWS_CONTAINS(expr, substr)                                     \
+    do {                                                                         \
+        bool cvm_threw_ = false;                                                 \
+        std::string cvm_sub_(substr);                                            \
+        try {                                                                    \
+            (void)(expr);                                                        \
+        } catch (const std::exception& cvm_ex_) {                                \
+            cvm_threw_ = true;                                                   \
+            std::string cvm_msg_ = cvm_ex_.what();                               \
+            if (cvm_msg_.find(cvm_sub_) == std::string::npos) {                  \
+                fail_test("Exception message '" + cvm_msg_ +                     \
+                              "' did not contain '" + cvm_sub_ + "'",            \
+                          __FILE__, __LINE__);                                   \
+            }                                                                    \
+        }                                                                        \
+        if (!cvm_threw_) {                                                       \
+            fail_test("Expected exception containing '" + cvm_sub_ +             \
+                          "', but nothing was thrown",                           \
+                      __FILE__, __LINE__);                                       \
+        }                                                                        \
+    } while (0)
+
+std::string run_source(std::string_view src, cvm::DispatchMode mode, bool enable_opt,
+                       std::string_view input_data = "", bool trace = false) {
+    cvm::Lexer lexer(src);
+    auto tokens = lexer.tokenize();
+
+    cvm::Parser parser(tokens);
+    auto ast = parser.parse();
+    if (enable_opt) cvm::optimize_ast(ast);
+
+    cvm::Compiler compiler;
+    cvm::Chunk chunk = compiler.compile(ast, /*repl_print_expr=*/false, enable_opt);
+
+    cvm::VM vm(trace, mode);
+    std::istringstream in{std::string(input_data)};
+    std::ostringstream out;
+    vm.run(chunk, compiler.functions(), in, out);
+    return out.str();
+}
+
+void assert_all_modes(std::string_view src, std::string_view expected_out,
+                      std::string_view input_data = "") {
+    for (bool opt : {false, true}) {
+        for (auto mode : {cvm::DispatchMode::Switch, cvm::DispatchMode::Threaded}) {
+            std::string actual = run_source(src, mode, opt, input_data);
+            if (actual != expected_out) {
+                std::ostringstream oss;
+                oss << "Output mismatch (opt=" << (opt ? "on" : "off")
+                    << ", dispatch=" << (mode == cvm::DispatchMode::Threaded ? "threaded" : "switch")
+                    << "): expected [" << expected_out << "], got [" << actual << "]";
+                throw std::runtime_error(oss.str());
+            }
+        }
+    }
+}
+
+std::string read_example_file(const std::string& filename) {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> candidates = {
+        fs::path("examples") / filename,
+        fs::path("..") / "examples" / filename,
+    };
+#ifdef CVM_SOURCE_DIR
+    candidates.insert(candidates.begin(), fs::path(CVM_SOURCE_DIR) / "examples" / filename);
+#endif
+    for (const auto& p : candidates) {
+        std::ifstream f(p);
+        if (f) {
+            std::ostringstream ss;
+            ss << f.rdbuf();
+            return ss.str();
+        }
+    }
+    throw std::runtime_error("Could not locate example file: " + filename);
+}
+
+// ============================================================================
+// Lexer Tests
+// ============================================================================
+
+TEST("lexer_tokens_keywords_and_comments") {
+    const std::string src =
+        "// leading comment\n"
+        "let fn return if else while true false nil print input\n"
+        "foo_1 0 42 9223372036854775807\n"
+        "+ - * / % ! = == != < <= > >= ( ) { } , ;\n"
+        "// trailing comment";
+
+    cvm::Lexer lexer(src);
+    auto tokens = lexer.tokenize();
+
+    const std::vector<cvm::TokenKind> expected = {
+        cvm::TokenKind::Let, cvm::TokenKind::Fn, cvm::TokenKind::Return,
+        cvm::TokenKind::If, cvm::TokenKind::Else, cvm::TokenKind::While,
+        cvm::TokenKind::True, cvm::TokenKind::False, cvm::TokenKind::Nil,
+        cvm::TokenKind::Print, cvm::TokenKind::Input,
+        cvm::TokenKind::Ident, cvm::TokenKind::Int, cvm::TokenKind::Int, cvm::TokenKind::Int,
+        cvm::TokenKind::Plus, cvm::TokenKind::Minus, cvm::TokenKind::Star,
+        cvm::TokenKind::Slash, cvm::TokenKind::Percent, cvm::TokenKind::Bang,
+        cvm::TokenKind::Equal, cvm::TokenKind::EqualEqual, cvm::TokenKind::BangEqual,
+        cvm::TokenKind::Less, cvm::TokenKind::LessEqual,
+        cvm::TokenKind::Greater, cvm::TokenKind::GreaterEqual,
+        cvm::TokenKind::LParen, cvm::TokenKind::RParen,
+        cvm::TokenKind::LBrace, cvm::TokenKind::RBrace,
+        cvm::TokenKind::Comma, cvm::TokenKind::Semicolon,
+        cvm::TokenKind::Eof
+    };
+
+    ASSERT_EQ(tokens.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_EQ(static_cast<int>(tokens[i].kind), static_cast<int>(expected[i]));
+    }
+    ASSERT_EQ(tokens[11].lexeme, std::string("foo_1"));
+    ASSERT_EQ(tokens[12].int_value, int64_t{0});
+    ASSERT_EQ(tokens[13].int_value, int64_t{42});
+    ASSERT_EQ(tokens[14].int_value, std::numeric_limits<int64_t>::max());
+    ASSERT_EQ(tokens[0].line, 2);
+    ASSERT_EQ(tokens[0].col, 1);
+}
+
+TEST("lexer_errors") {
+    ASSERT_THROWS_CONTAINS(cvm::Lexer("let x = @;").tokenize(), "Unexpected character '@'");
+    ASSERT_THROWS_CONTAINS(cvm::Lexer("99999999999999999999999;").tokenize(),
+                           "Integer literal out of 64-bit range");
+}
+
+// ============================================================================
+// Parser Tests
+// ============================================================================
+
+TEST("parser_ast_and_precedence") {
+    cvm::Lexer lexer("let x = 1 + 2 * 3 == 7;");
+    auto tokens = lexer.tokenize();
+    cvm::Parser parser(tokens);
+    auto ast = parser.parse();
+
+    ASSERT_EQ(ast.size(), size_t{1});
+    auto* let_stmt = std::get_if<cvm::LetStmt>(&ast[0]->node);
+    ASSERT_TRUE(let_stmt != nullptr);
+    ASSERT_EQ(let_stmt->name, std::string("x"));
+
+    auto* eq = std::get_if<cvm::BinaryExpr>(&let_stmt->init->node);
+    ASSERT_TRUE(eq != nullptr);
+    ASSERT_EQ(static_cast<int>(eq->op), static_cast<int>(cvm::TokenKind::EqualEqual));
+
+    auto* add = std::get_if<cvm::BinaryExpr>(&eq->left->node);
+    ASSERT_TRUE(add != nullptr);
+    ASSERT_EQ(static_cast<int>(add->op), static_cast<int>(cvm::TokenKind::Plus));
+
+    auto* mul = std::get_if<cvm::BinaryExpr>(&add->right->node);
+    ASSERT_TRUE(mul != nullptr);
+    ASSERT_EQ(static_cast<int>(mul->op), static_cast<int>(cvm::TokenKind::Star));
+}
+
+TEST("parser_errors") {
+    auto parse_src = [](std::string_view src) {
+        auto tokens = cvm::Lexer(src).tokenize();
+        return cvm::Parser(tokens).parse();
+    };
+    ASSERT_THROWS_CONTAINS(parse_src("let x = 1"), "Expected ';'");
+    ASSERT_THROWS_CONTAINS(parse_src("if (true { print 1; }"), "Expected ')'");
+    ASSERT_THROWS_CONTAINS(parse_src("{ print 1;"), "Expected '}'");
+    ASSERT_THROWS_CONTAINS(parse_src("let x = ;"), "Expected expression");
+}
+
+// ============================================================================
+// Optimizer Tests
+// ============================================================================
+
+TEST("optimizer_ast_constant_folding_and_dead_branches") {
+    const std::string src =
+        "let x = (2 + 3) * 4 - 10 % 3;\n"
+        "if (false) { print 1; } else { print x; }\n"
+        "if (true) { print 2; } else { print 99; }\n"
+        "while (false) { print 3; }\n"
+        "print !(10 < 5);\n"
+        "print (true == false);\n";
+
+    auto tokens = cvm::Lexer(src).tokenize();
+    auto ast = cvm::Parser(tokens).parse();
+    cvm::optimize_ast(ast);
+
+    // Check let x folded to 19
+    auto* let_x = std::get_if<cvm::LetStmt>(&ast[0]->node);
+    ASSERT_TRUE(let_x != nullptr);
+    auto* folded_x = std::get_if<cvm::IntLit>(&let_x->init->node);
+    ASSERT_TRUE(folded_x != nullptr);
+    ASSERT_EQ(folded_x->value, int64_t{19});
+
+    // if (false) replaced with else branch block
+    ASSERT_TRUE(std::holds_alternative<cvm::BlockStmt>(ast[1]->node));
+    // if (true) replaced with then branch block
+    ASSERT_TRUE(std::holds_alternative<cvm::BlockStmt>(ast[2]->node));
+    // while (false) replaced with empty block
+    auto* empty_blk = std::get_if<cvm::BlockStmt>(&ast[3]->node);
+    ASSERT_TRUE(empty_blk != nullptr);
+    ASSERT_EQ(empty_blk->stmts.size(), size_t{0});
+
+    // !(10 < 5) -> true
+    auto* p4 = std::get_if<cvm::PrintStmt>(&ast[4]->node);
+    ASSERT_TRUE(p4 != nullptr);
+    auto* b4 = std::get_if<cvm::BoolLit>(&p4->value->node);
+    ASSERT_TRUE(b4 != nullptr);
+    ASSERT_TRUE(b4->value);
+
+    // (true == false) -> false
+    auto* p5 = std::get_if<cvm::PrintStmt>(&ast[5]->node);
+    ASSERT_TRUE(p5 != nullptr);
+    auto* b5 = std::get_if<cvm::BoolLit>(&p5->value->node);
+    ASSERT_TRUE(b5 != nullptr);
+    ASSERT_FALSE(b5->value);
+}
+
+TEST("optimizer_overflow_and_divzero_guards") {
+    // Must not trigger signed overflow UB or crash during constant folding
+    const std::string src =
+        "let a = 9223372036854775807 + 1;\n"
+        "let b = -9223372036854775807 - 2;\n"
+        "let c = 9223372036854775807 * 2;\n"
+        "let d = 1 / 0;\n"
+        "let e = 1 % 0;\n"
+        "let f = (-9223372036854775807 - 1) / -1;\n"
+        "let g = (-9223372036854775807 - 1) % -1;\n";
+
+    auto tokens = cvm::Lexer(src).tokenize();
+    auto ast = cvm::Parser(tokens).parse();
+    cvm::optimize_ast(ast);
+
+    // None of these should fold into IntLit
+    for (size_t i = 0; i < ast.size(); ++i) {
+        auto* l = std::get_if<cvm::LetStmt>(&ast[i]->node);
+        ASSERT_TRUE(l != nullptr);
+        ASSERT_FALSE(std::holds_alternative<cvm::IntLit>(l->init->node));
+    }
+}
+
+TEST("optimizer_peephole_bytecode_reduction") {
+    const std::string opt_demo = read_example_file("opt_demo.cvm");
+
+    auto compile_only = [&](bool enable_opt) {
+        auto tokens = cvm::Lexer(opt_demo).tokenize();
+        auto ast = cvm::Parser(tokens).parse();
+        if (enable_opt) cvm::optimize_ast(ast);
+        cvm::Compiler compiler;
+        return compiler.compile(ast, false, enable_opt);
+    };
+
+    cvm::Chunk unopt = compile_only(false);
+    cvm::Chunk opt = compile_only(true);
+
+    ASSERT_EQ(unopt.code.size(), size_t{66});
+    ASSERT_EQ(opt.code.size(), size_t{19});
+
+    // Verify fused LE and absence of NOT/JMP in optimized chunk
+    bool saw_le = false;
+    for (size_t off = 0; off < opt.code.size();) {
+        auto op = static_cast<cvm::OpCode>(opt.code[off]);
+        if (op == cvm::OpCode::LE) saw_le = true;
+        ASSERT_TRUE(op != cvm::OpCode::NOT);
+        ASSERT_TRUE(op != cvm::OpCode::JMP);
+        ASSERT_TRUE(op != cvm::OpCode::JMP_IF_FALSE);
+        off += cvm::opcode_size(op);
+    }
+    ASSERT_TRUE(saw_le);
+
+    assert_all_modes(opt_demo, "40\ntrue\n");
+}
+
+TEST("optimizer_peephole_unreachable_and_pure_pop") {
+    const std::string src =
+        "fn f() {\n"
+        "    return 7;\n"
+        "    print 999;\n"
+        "}\n"
+        "123;\n"
+        "true;\n"
+        "nil;\n"
+        "print f();\n";
+
+    auto tokens = cvm::Lexer(src).tokenize();
+    auto ast = cvm::Parser(tokens).parse();
+    cvm::optimize_ast(ast);
+    cvm::Compiler compiler;
+    cvm::Chunk entry = compiler.compile(ast, false, true);
+
+    // Pure pushes followed by POP (123;, true;, nil;) should be removed
+    for (size_t off = 0; off < entry.code.size();) {
+        auto op = static_cast<cvm::OpCode>(entry.code[off]);
+        ASSERT_TRUE(op != cvm::OpCode::POP);
+        off += cvm::opcode_size(op);
+    }
+
+    // Unreachable print 999 and trailing NIL+RET after return 7 should be removed
+    const auto& fn_chunk = compiler.functions().at(0).chunk;
+    for (size_t off = 0; off < fn_chunk.code.size();) {
+        auto op = static_cast<cvm::OpCode>(fn_chunk.code[off]);
+        ASSERT_TRUE(op != cvm::OpCode::PRINT);
+        off += cvm::opcode_size(op);
+    }
+
+    assert_all_modes(src, "7\n");
+}
+
+// ============================================================================
+// VM Execution & Language Feature Tests
+// ============================================================================
+
+TEST("vm_arithmetic_comparisons_and_equality") {
+    const std::string src =
+        "print 1 + 2 * 3 - 4 / 2 + 7 % 3;\n"
+        "print -(-5);\n"
+        "print !false;\n"
+        "print 3 < 4;\n"
+        "print 4 <= 4;\n"
+        "print 5 > 5;\n"
+        "print 5 >= 5;\n"
+        "print nil == nil;\n"
+        "print true == 1;\n"
+        "print true != false;\n";
+
+    assert_all_modes(src, "6\n5\ntrue\ntrue\ntrue\nfalse\ntrue\ntrue\nfalse\ntrue\n");
+}
+
+TEST("vm_locals_scoping_and_shadowing") {
+    const std::string src =
+        "let x = 10;\n"
+        "{\n"
+        "    let x = 20;\n"
+        "    let y = 5;\n"
+        "    print x + y;\n"
+        "    x = 30;\n"
+        "    print x;\n"
+        "}\n"
+        "print x;\n";
+
+    assert_all_modes(src, "25\n30\n10\n");
+}
+
+TEST("vm_control_flow_if_else_while") {
+    const std::string src =
+        "let i = 0;\n"
+        "let acc = 0;\n"
+        "while (i < 5) {\n"
+        "    if (i == 0) {\n"
+        "        acc = acc + 100;\n"
+        "    } else if (i % 2 == 0) {\n"
+        "        acc = acc + i * 10;\n"
+        "    } else {\n"
+        "        acc = acc + i;\n"
+        "    }\n"
+        "    i = i + 1;\n"
+        "}\n"
+        "print acc;\n";
+
+    // i=0: +100; i=1: +1; i=2: +20; i=3: +3; i=4: +40 => 164
+    assert_all_modes(src, "164\n");
+}
+
+TEST("vm_functions_recursion_and_implicit_returns") {
+    const std::string src =
+        "fn empty() {\n"
+        "    let local_a = 42;\n"
+        "}\n"
+        "fn bare_ret(x) {\n"
+        "    if (x > 0) { return; }\n"
+        "    return x;\n"
+        "}\n"
+        "fn ack_like(a, b, c) {\n"
+        "    let tmp = a + b;\n"
+        "    return tmp * c;\n"
+        "}\n"
+        "print empty();\n"
+        "print bare_ret(1);\n"
+        "print bare_ret(-3);\n"
+        "print ack_like(2, 3, 4);\n"
+        "ack_like(1, 1, 1);\n";
+
+    assert_all_modes(src, "nil\nnil\n-3\n20\n");
+}
+
+TEST("vm_examples_end_to_end") {
+    assert_all_modes(read_example_file("opt_demo.cvm"), "40\ntrue\n");
+    assert_all_modes(read_example_file("rec_fib.cvm"), "55\n6765\n");
+    assert_all_modes(read_example_file("gcd.cvm"), "6\n6\ntrue\nfalse\n");
+    assert_all_modes(read_example_file("fib.cvm"),
+                     "0\n1\n1\n2\n3\n5\n8\n13\n21\n34\n55\n89\n144\n233\n377\n");
+    assert_all_modes(read_example_file("sum.cvm"), "55\n", "10\n");
+    assert_all_modes(read_example_file("prime.cvm"), "true\n", "97\n");
+    assert_all_modes(read_example_file("prime.cvm"), "false\n", "91\n");
+    assert_all_modes(read_example_file("prime.cvm"), "false\n", "1\n");
+}
+
+TEST("vm_repl_incremental_state") {
+    cvm::Compiler compiler;
+    cvm::VM vm(false, cvm::DispatchMode::Threaded);
+
+    auto eval_line = [&](std::string_view line) {
+        auto tokens = cvm::Lexer(line).tokenize();
+        auto ast = cvm::Parser(tokens).parse();
+        cvm::optimize_ast(ast);
+        cvm::Chunk chunk = compiler.compile(ast, /*repl_print_expr=*/true, /*enable_opt=*/true);
+        std::istringstream in;
+        std::ostringstream out;
+        vm.run(chunk, compiler.functions(), in, out, /*reset_globals=*/false);
+        return out.str();
+    };
+
+    ASSERT_EQ(eval_line("let x = 10;"), std::string(""));
+    ASSERT_EQ(eval_line("x + 5;"), std::string("15\n"));
+    ASSERT_EQ(eval_line("fn inc(n) { return n + 1; }"), std::string(""));
+    ASSERT_EQ(eval_line("inc(x);"), std::string("11\n"));
+    ASSERT_EQ(eval_line("x = inc(x);"), std::string(""));
+    ASSERT_EQ(eval_line("x;"), std::string("11\n"));
+}
+
+TEST("vm_trace_and_disassemble_output") {
+    std::string out = run_source("let a = 3; print a + 4;", cvm::DispatchMode::Switch,
+                                 /*enable_opt=*/false, "", /*trace=*/true);
+    ASSERT_TRUE(out.find("OP_CONST") != std::string::npos);
+    ASSERT_TRUE(out.find("OP_SET_GLOBAL") != std::string::npos);
+    ASSERT_TRUE(out.find("7\n") != std::string::npos);
+}
+
+// ============================================================================
+// Compile & Runtime Error Tests
+// ============================================================================
+
+TEST("compile_errors") {
+    auto compile_src = [](std::string_view src) {
+        auto tokens = cvm::Lexer(src).tokenize();
+        auto ast = cvm::Parser(tokens).parse();
+        cvm::Compiler compiler;
+        return compiler.compile(ast, false, true);
+    };
+
+    ASSERT_THROWS_CONTAINS(compile_src("fn f() {} fn f() {}"), "duplicate function 'f'");
+    ASSERT_THROWS_CONTAINS(compile_src("fn f() { fn g() {} }"), "nested function declarations");
+    ASSERT_THROWS_CONTAINS(compile_src("return 1;"), "outside a function");
+    ASSERT_THROWS_CONTAINS(compile_src("print missing;"), "undeclared variable 'missing'");
+    ASSERT_THROWS_CONTAINS(compile_src("missing = 1;"), "undeclared variable 'missing'");
+    ASSERT_THROWS_CONTAINS(compile_src("{ let a = 1; let a = 2; }"), "already declared in this scope");
+    ASSERT_THROWS_CONTAINS(compile_src("nope(1);"), "undefined function 'nope'");
+    ASSERT_THROWS_CONTAINS(compile_src("fn f(a, b) { return a + b; } print f(1);"),
+                           "expects 2 argument(s), got 1");
+}
+
+TEST("runtime_errors_both_dispatch_modes") {
+    auto assert_runtime_err = [](std::string_view src, std::string_view expected_substr,
+                                 std::string_view input_data = "") {
+        for (bool opt : {false, true}) {
+            for (auto mode : {cvm::DispatchMode::Switch, cvm::DispatchMode::Threaded}) {
+                ASSERT_THROWS_CONTAINS(run_source(src, mode, opt, input_data), expected_substr);
+            }
+        }
+    };
+
+    assert_runtime_err("let z = 0; print 10 / z;", "Division by zero");
+    assert_runtime_err("let z = 0; print 10 % z;", "Modulo by zero");
+    assert_runtime_err("let m = -9223372036854775807 - 1; let k = -1; print m / k;",
+                       "Integer division overflow");
+    assert_runtime_err("let m = -9223372036854775807 - 1; let k = -1; print m % k;",
+                       "Integer modulo overflow");
+    assert_runtime_err("print 1 + true;", "Type error: expected integer");
+    assert_runtime_err("print !1;", "Type error: expected boolean");
+    assert_runtime_err("if (1) { print 1; }", "Type error: expected boolean");
+    assert_runtime_err("print input;", "Invalid integer input", "not_a_number");
+    assert_runtime_err("fn inf(n) { return inf(n + 1); } print inf(0);",
+                       "max call depth exceeded");
+}
+
+} // namespace
+
+int main() {
+    int passed = 0;
+    int failed = 0;
+
+    for (const auto& tc : registry()) {
+        try {
+            tc.fn();
+            std::cout << "[PASS] " << tc.name << "\n";
+            ++passed;
+        } catch (const std::exception& ex) {
+            std::cerr << "[FAIL] " << tc.name << ": " << ex.what() << "\n";
+            ++failed;
+        }
+    }
+
+    std::cout << "\n" << passed << " passed, " << failed << " failed ("
+              << registry().size() << " total)\n";
+    return failed == 0 ? 0 : 1;
+}

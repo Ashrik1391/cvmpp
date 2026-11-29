@@ -1,0 +1,6 @@
+cvm
+cvm_tests
+cvm.dSYM/
+cvm_tests.dSYM/
+build/
+.DS_Store

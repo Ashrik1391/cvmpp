@@ -1,0 +1,10 @@
+let x = (2 + 3) * 4 + 100 / 5;
+if (10 < 2) {
+    print 999999;
+} else {
+    print x;
+}
+while (false) {
+    print 123456;
+}
+print !!(x <= 40);

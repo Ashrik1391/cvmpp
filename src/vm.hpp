@@ -1,0 +1,352 @@
+#pragma once
+
+#include "chunk.hpp"
+
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace cvm {
+
+enum class DispatchMode : uint8_t { Switch, Threaded };
+
+class VM {
+public:
+    static constexpr size_t MAX_CALL_DEPTH = 1024;
+
+    explicit VM(bool trace = false, DispatchMode mode = DispatchMode::Threaded)
+        : trace_(trace), mode_(mode) {
+        stack_.reserve(4096);
+        frames_.reserve(MAX_CALL_DEPTH);
+    }
+
+    void set_trace(bool trace) { trace_ = trace; }
+    void set_dispatch(DispatchMode mode) { mode_ = mode; }
+    void reset() { stack_.clear(); globals_.clear(); frames_.clear(); }
+
+    void run(const Chunk& entry, const std::vector<Function>& functions = {},
+             std::istream& in = std::cin, std::ostream& out = std::cout,
+             bool reset_globals = true) {
+        stack_.clear();
+        frames_.clear();
+
+        if (reset_globals) {
+            globals_.assign(entry.global_names.size(), Value::nil());
+        } else if (globals_.size() < entry.global_names.size()) {
+            globals_.resize(entry.global_names.size(), Value::nil());
+        }
+
+        frames_.push_back(CallFrame{&entry, 0, 0, "<script>"});
+
+#if defined(__GNUC__) || defined(__clang__)
+        if (!trace_ && mode_ == DispatchMode::Threaded) {
+            run_threaded(functions, in, out);
+            return;
+        }
+#endif
+        run_switch(functions, in, out);
+    }
+
+private:
+    struct CallFrame {
+        const Chunk* chunk;
+        size_t ip;
+        size_t base;
+        std::string_view name;
+    };
+
+    bool trace_;
+    DispatchMode mode_;
+    std::vector<Value> stack_;
+    std::vector<Value> globals_;
+    std::vector<CallFrame> frames_;
+
+    [[noreturn]] void runtime_error(const std::string& msg) const {
+        std::ostringstream oss;
+        oss << "Runtime error: " << msg << "\n";
+        for (int i = static_cast<int>(frames_.size()) - 1; i >= 0; --i) {
+            const auto& f = frames_[static_cast<size_t>(i)];
+            size_t idx = f.ip > 0 ? f.ip - 1 : 0;
+            int line = idx < f.chunk->lines.size() ? f.chunk->lines[idx] : -1;
+            oss << "  [line " << line << "] in " << f.name << "\n";
+        }
+        throw std::runtime_error(oss.str());
+    }
+
+    void run_switch(const std::vector<Function>& functions, std::istream& in, std::ostream& out) {
+        std::vector<std::string> fn_names;
+        if (trace_) {
+            fn_names.reserve(functions.size());
+            for (const auto& f : functions) fn_names.push_back(f.name);
+        }
+
+        CallFrame* frame = &frames_.back();
+        const uint8_t* code = frame->chunk->code.data();
+        size_t code_len = frame->chunk->code.size();
+        const Value* consts = frame->chunk->constants.data();
+        size_t ip = frame->ip;
+
+        auto fail = [&](const std::string& msg) { frame->ip = ip; runtime_error(msg); };
+        auto read_u16 = [&]() -> uint16_t {
+            if (ip + 2 > code_len) fail("Truncated u16 operand");
+            uint16_t val = static_cast<uint16_t>((static_cast<uint16_t>(code[ip]) << 8) | code[ip + 1]);
+            ip += 2;
+            return val;
+        };
+        auto pop = [&]() -> Value {
+            if (stack_.size() <= frame->base) fail("Stack underflow");
+            Value v = stack_.back();
+            stack_.pop_back();
+            return v;
+        };
+        auto pop_int = [&]() -> int64_t {
+            Value v = pop();
+            if (!v.is_int()) fail("Type error: expected integer");
+            return v.as_int();
+        };
+        auto pop_bool = [&]() -> bool {
+            Value v = pop();
+            if (!v.is_bool()) fail("Type error: expected boolean");
+            return v.as_bool();
+        };
+
+        while (ip < code_len) {
+            if (trace_) {
+                out << "          [" << frame->name << "] stack: ";
+                for (const auto& v : stack_) out << "[" << v << "]";
+                out << "\n";
+                frame->chunk->disassemble_instruction(ip, out, &fn_names);
+            }
+
+            auto op = static_cast<OpCode>(code[ip++]);
+            switch (op) {
+                case OpCode::CONST:      stack_.push_back(consts[read_u16()]); break;
+                case OpCode::TRUE:       stack_.push_back(Value::from_bool(true)); break;
+                case OpCode::FALSE:      stack_.push_back(Value::from_bool(false)); break;
+                case OpCode::NIL:        stack_.push_back(Value::nil()); break;
+                case OpCode::POP:        (void)pop(); break;
+                case OpCode::GET_LOCAL:  stack_.push_back(stack_[frame->base + read_u16()]); break;
+                case OpCode::SET_LOCAL:  { uint16_t s = read_u16(); stack_[frame->base + s] = pop(); break; }
+                case OpCode::GET_GLOBAL: stack_.push_back(globals_[read_u16()]); break;
+                case OpCode::SET_GLOBAL: globals_[read_u16()] = pop(); break;
+
+                case OpCode::ADD: { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_int(a + b)); break; }
+                case OpCode::SUB: { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_int(a - b)); break; }
+                case OpCode::MUL: { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_int(a * b)); break; }
+                case OpCode::DIV: {
+                    int64_t b = pop_int(), a = pop_int();
+                    if (b == 0) fail("Division by zero");
+                    if (a == std::numeric_limits<int64_t>::min() && b == -1) fail("Integer division overflow");
+                    stack_.push_back(Value::from_int(a / b));
+                    break;
+                }
+                case OpCode::MOD: {
+                    int64_t b = pop_int(), a = pop_int();
+                    if (b == 0) fail("Modulo by zero");
+                    if (a == std::numeric_limits<int64_t>::min() && b == -1) fail("Integer modulo overflow");
+                    stack_.push_back(Value::from_int(a % b));
+                    break;
+                }
+                case OpCode::NEG: { stack_.push_back(Value::from_int(-pop_int())); break; }
+                case OpCode::NOT: { stack_.push_back(Value::from_bool(!pop_bool())); break; }
+
+                case OpCode::EQ:  { Value b = pop(), a = pop(); stack_.push_back(Value::from_bool(a == b)); break; }
+                case OpCode::NEQ: { Value b = pop(), a = pop(); stack_.push_back(Value::from_bool(a != b)); break; }
+                case OpCode::LT:  { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_bool(a < b)); break; }
+                case OpCode::LE:  { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_bool(a <= b)); break; }
+                case OpCode::GT:  { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_bool(a > b)); break; }
+                case OpCode::GE:  { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_bool(a >= b)); break; }
+
+                case OpCode::JMP:          ip += read_u16(); break;
+                case OpCode::JMP_IF_FALSE: { uint16_t off = read_u16(); if (!pop_bool()) ip += off; break; }
+                case OpCode::LOOP:         ip -= read_u16(); break;
+
+                case OpCode::CALL: {
+                    uint16_t fn_id = read_u16();
+                    if (fn_id >= functions.size()) fail("Invalid function id");
+                    if (frames_.size() >= MAX_CALL_DEPTH) fail("Stack overflow (max call depth exceeded)");
+                    const Function& fn = functions[fn_id];
+                    if (stack_.size() < fn.arity) fail("Stack underflow on call");
+                    frame->ip = ip;
+                    size_t new_base = stack_.size() - fn.arity;
+                    frames_.push_back(CallFrame{&fn.chunk, 0, new_base, fn.name});
+                    frame = &frames_.back();
+                    code = frame->chunk->code.data();
+                    code_len = frame->chunk->code.size();
+                    consts = frame->chunk->constants.data();
+                    ip = 0;
+                    break;
+                }
+                case OpCode::RET: {
+                    Value result = pop();
+                    size_t old_base = frame->base;
+                    frames_.pop_back();
+                    if (frames_.empty()) return;
+                    stack_.resize(old_base);
+                    stack_.push_back(result);
+                    frame = &frames_.back();
+                    code = frame->chunk->code.data();
+                    code_len = frame->chunk->code.size();
+                    consts = frame->chunk->constants.data();
+                    ip = frame->ip;
+                    break;
+                }
+                case OpCode::INPUT: {
+                    int64_t val = 0;
+                    if (!(in >> val)) fail("Invalid integer input");
+                    stack_.push_back(Value::from_int(val));
+                    break;
+                }
+                case OpCode::PRINT: out << pop() << "\n"; break;
+                case OpCode::HALT:  return;
+            }
+        }
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wgnu-label-as-value"
+#endif
+    void run_threaded(const std::vector<Function>& functions, std::istream& in, std::ostream& out) {
+        static void* const dispatch_table[] = {
+            &&L_CONST, &&L_TRUE, &&L_FALSE, &&L_NIL, &&L_POP,
+            &&L_GET_LOCAL, &&L_SET_LOCAL, &&L_GET_GLOBAL, &&L_SET_GLOBAL,
+            &&L_ADD, &&L_SUB, &&L_MUL, &&L_DIV, &&L_MOD,
+            &&L_NEG, &&L_NOT,
+            &&L_EQ, &&L_NEQ, &&L_LT, &&L_LE, &&L_GT, &&L_GE,
+            &&L_JMP, &&L_JMP_IF_FALSE, &&L_LOOP,
+            &&L_CALL, &&L_RET,
+            &&L_INPUT, &&L_PRINT, &&L_HALT
+        };
+        static_assert(sizeof(dispatch_table) / sizeof(dispatch_table[0]) ==
+                      static_cast<size_t>(OpCode::HALT) + 1,
+                      "Dispatch table size mismatch with OpCode enum");
+
+        CallFrame* frame = &frames_.back();
+        const uint8_t* code = frame->chunk->code.data();
+        size_t code_len = frame->chunk->code.size();
+        const Value* consts = frame->chunk->constants.data();
+        size_t ip = frame->ip;
+
+        auto fail = [&](const std::string& msg) { frame->ip = ip; runtime_error(msg); };
+        auto read_u16 = [&]() -> uint16_t {
+            if (ip + 2 > code_len) fail("Truncated u16 operand");
+            uint16_t val = static_cast<uint16_t>((static_cast<uint16_t>(code[ip]) << 8) | code[ip + 1]);
+            ip += 2;
+            return val;
+        };
+        auto pop = [&]() -> Value {
+            if (stack_.size() <= frame->base) fail("Stack underflow");
+            Value v = stack_.back();
+            stack_.pop_back();
+            return v;
+        };
+        auto pop_int = [&]() -> int64_t {
+            Value v = pop();
+            if (!v.is_int()) fail("Type error: expected integer");
+            return v.as_int();
+        };
+        auto pop_bool = [&]() -> bool {
+            Value v = pop();
+            if (!v.is_bool()) fail("Type error: expected boolean");
+            return v.as_bool();
+        };
+
+#define DISPATCH() goto *dispatch_table[code[ip++]]
+
+        if (code_len == 0) return;
+        DISPATCH();
+
+        L_CONST:      stack_.push_back(consts[read_u16()]); DISPATCH();
+        L_TRUE:       stack_.push_back(Value::from_bool(true)); DISPATCH();
+        L_FALSE:      stack_.push_back(Value::from_bool(false)); DISPATCH();
+        L_NIL:        stack_.push_back(Value::nil()); DISPATCH();
+        L_POP:        (void)pop(); DISPATCH();
+        L_GET_LOCAL:  stack_.push_back(stack_[frame->base + read_u16()]); DISPATCH();
+        L_SET_LOCAL:  { uint16_t s = read_u16(); stack_[frame->base + s] = pop(); DISPATCH(); }
+        L_GET_GLOBAL: stack_.push_back(globals_[read_u16()]); DISPATCH();
+        L_SET_GLOBAL: globals_[read_u16()] = pop(); DISPATCH();
+
+        L_ADD: { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_int(a + b)); DISPATCH(); }
+        L_SUB: { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_int(a - b)); DISPATCH(); }
+        L_MUL: { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_int(a * b)); DISPATCH(); }
+        L_DIV: {
+            int64_t b = pop_int(), a = pop_int();
+            if (b == 0) fail("Division by zero");
+            if (a == std::numeric_limits<int64_t>::min() && b == -1) fail("Integer division overflow");
+            stack_.push_back(Value::from_int(a / b));
+            DISPATCH();
+        }
+        L_MOD: {
+            int64_t b = pop_int(), a = pop_int();
+            if (b == 0) fail("Modulo by zero");
+            if (a == std::numeric_limits<int64_t>::min() && b == -1) fail("Integer modulo overflow");
+            stack_.push_back(Value::from_int(a % b));
+            DISPATCH();
+        }
+        L_NEG: { stack_.push_back(Value::from_int(-pop_int())); DISPATCH(); }
+        L_NOT: { stack_.push_back(Value::from_bool(!pop_bool())); DISPATCH(); }
+
+        L_EQ:  { Value b = pop(), a = pop(); stack_.push_back(Value::from_bool(a == b)); DISPATCH(); }
+        L_NEQ: { Value b = pop(), a = pop(); stack_.push_back(Value::from_bool(a != b)); DISPATCH(); }
+        L_LT:  { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_bool(a < b)); DISPATCH(); }
+        L_LE:  { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_bool(a <= b)); DISPATCH(); }
+        L_GT:  { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_bool(a > b)); DISPATCH(); }
+        L_GE:  { int64_t b = pop_int(), a = pop_int(); stack_.push_back(Value::from_bool(a >= b)); DISPATCH(); }
+
+        L_JMP:          ip += read_u16(); DISPATCH();
+        L_JMP_IF_FALSE: { uint16_t off = read_u16(); if (!pop_bool()) ip += off; DISPATCH(); }
+        L_LOOP:         ip -= read_u16(); DISPATCH();
+
+        L_CALL: {
+            uint16_t fn_id = read_u16();
+            if (fn_id >= functions.size()) fail("Invalid function id");
+            if (frames_.size() >= MAX_CALL_DEPTH) fail("Stack overflow (max call depth exceeded)");
+            const Function& fn = functions[fn_id];
+            if (stack_.size() < fn.arity) fail("Stack underflow on call");
+            frame->ip = ip;
+            size_t new_base = stack_.size() - fn.arity;
+            frames_.push_back(CallFrame{&fn.chunk, 0, new_base, fn.name});
+            frame = &frames_.back();
+            code = frame->chunk->code.data();
+            code_len = frame->chunk->code.size();
+            consts = frame->chunk->constants.data();
+            ip = 0;
+            DISPATCH();
+        }
+        L_RET: {
+            Value result = pop();
+            size_t old_base = frame->base;
+            frames_.pop_back();
+            if (frames_.empty()) return;
+            stack_.resize(old_base);
+            stack_.push_back(result);
+            frame = &frames_.back();
+            code = frame->chunk->code.data();
+            code_len = frame->chunk->code.size();
+            consts = frame->chunk->constants.data();
+            ip = frame->ip;
+            DISPATCH();
+        }
+        L_INPUT: {
+            int64_t val = 0;
+            if (!(in >> val)) fail("Invalid integer input");
+            stack_.push_back(Value::from_int(val));
+            DISPATCH();
+        }
+        L_PRINT: out << pop() << "\n"; DISPATCH();
+        L_HALT:  return;
+
+#undef DISPATCH
+    }
+#pragma GCC diagnostic pop
+#endif
+};
+
+} // namespace cvm
