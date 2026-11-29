@@ -233,6 +233,43 @@ TEST("parser_errors") {
 
     std::string deep = std::string(600, '(') + "1" + std::string(600, ')') + ";";
     ASSERT_THROWS_CONTAINS(parse_src(deep), "Maximum nesting depth exceeded");
+
+    std::string deep_elseif = "if (false) { print 0; }";
+    for (int i = 0; i < 520; ++i) {
+        deep_elseif += " else if (false) { print 0; }";
+    }
+    deep_elseif += " else { print 1; }";
+    ASSERT_THROWS_CONTAINS(parse_src(deep_elseif), "Maximum nesting depth exceeded");
+
+    std::string deep_arith = "1";
+    for (int i = 0; i < 600; ++i) {
+        deep_arith += " + 1";
+    }
+    deep_arith += ";";
+    ASSERT_THROWS_CONTAINS(parse_src(deep_arith), "Maximum nesting depth exceeded");
+
+    std::string deep_mul = "1";
+    for (int i = 0; i < 600; ++i) {
+        deep_mul += " * 1";
+    }
+    deep_mul += ";";
+    ASSERT_THROWS_CONTAINS(parse_src(deep_mul), "Maximum nesting depth exceeded");
+}
+
+TEST("parser_and_compiler_moderate_chains_all_modes") {
+    std::string chain_elseif = "let x = 25;\n if (x == 0) { print 0; }";
+    for (int i = 1; i <= 50; ++i) {
+        chain_elseif += " else if (x == " + std::to_string(i) + ") { print " + std::to_string(i) + "; }";
+    }
+    chain_elseif += " else { print -1; }\n";
+    assert_all_modes(chain_elseif, "25\n");
+
+    std::string chain_arith = "print 1";
+    for (int i = 0; i < 300; ++i) {
+        chain_arith += " + 1";
+    }
+    chain_arith += ";\n";
+    assert_all_modes(chain_arith, "301\n");
 }
 
 // ============================================================================
@@ -518,6 +555,40 @@ TEST("vm_repl_incremental_state") {
     ASSERT_EQ(eval_line("x;"), std::string("99\n"));
 }
 
+TEST("vm_repl_function_redefinition_arity_protection") {
+    for (bool opt : {false, true}) {
+        for (auto mode : {cvm::DispatchMode::Switch, cvm::DispatchMode::Threaded}) {
+            cvm::Compiler compiler;
+            cvm::VM vm(false, mode);
+
+            auto eval_line = [&](std::string_view line) {
+                auto tokens = cvm::Lexer(line).tokenize();
+                auto ast = cvm::Parser(tokens).parse();
+                if (opt) cvm::optimize_ast(ast);
+                cvm::Chunk chunk = compiler.compile(ast, /*repl_print_expr=*/true, opt);
+                std::istringstream in;
+                std::ostringstream out;
+                vm.run(chunk, compiler.functions(), in, out, /*reset_globals=*/false);
+                return out.str();
+            };
+
+            ASSERT_EQ(eval_line("fn f(x) { return x; }"), std::string(""));
+            ASSERT_EQ(eval_line("fn g() { let local = 99; let z = f(1); return local + z; }"),
+                      std::string(""));
+            ASSERT_EQ(eval_line("g();"), std::string("100\n"));
+
+            // Redefining with different arity must be rejected without corrupting state
+            ASSERT_THROWS_CONTAINS(eval_line("fn f(x, y) { return x + y; }"),
+                                   "Cannot redefine function 'f' with a different arity");
+            ASSERT_EQ(eval_line("g();"), std::string("100\n"));
+
+            // Redefining with the same arity is allowed and updates callers
+            ASSERT_EQ(eval_line("fn f(x) { return x * 10; }"), std::string(""));
+            ASSERT_EQ(eval_line("g();"), std::string("109\n"));
+        }
+    }
+}
+
 TEST("vm_trace_and_disassemble_output") {
     std::string out = run_source("let a = 3; print a + 4;", cvm::DispatchMode::Switch,
                                  /*enable_opt=*/false, "", /*trace=*/true);
@@ -580,6 +651,9 @@ TEST("runtime_errors_both_dispatch_modes") {
     assert_runtime_err("print -(-9223372036854775807 - 1);", "Integer overflow");
     assert_runtime_err("print 1 + true;", "Type error: expected integer");
     assert_runtime_err("print !1;", "Type error: expected boolean");
+    assert_runtime_err("print !!1;", "Type error: expected boolean");
+    assert_runtime_err("let x = 1; print !!x;", "Type error: expected boolean");
+    assert_runtime_err("print !!nil;", "Type error: expected boolean");
     assert_runtime_err("if (1) { print 1; }", "Type error: expected boolean");
     assert_runtime_err("print input;", "Invalid integer input", "not_a_number");
     assert_runtime_err("fn inf(n) { return inf(n + 1); } print inf(0);",
@@ -685,7 +759,90 @@ TEST("vm_operand_and_jump_bounds_checks_both_modes") {
             c.emit_u8(255, 1);
             expect_err(c, "Unknown opcode");
         }
+        {
+            cvm::Chunk c;
+            c.emit_op(cvm::OpCode::CALL, 1);
+            c.emit_u16(0, 1);
+            c.emit_u8(0, 1);
+            expect_err(c, "Invalid function id");
+        }
+        {
+            cvm::Function callee{"f", 1, cvm::Chunk{}};
+            callee.chunk.emit_op(cvm::OpCode::GET_LOCAL, 1);
+            callee.chunk.emit_u16(0, 1);
+            callee.chunk.emit_op(cvm::OpCode::RET, 1);
+
+            cvm::Chunk entry;
+            entry.emit_op(cvm::OpCode::TRUE, 1);
+            entry.emit_op(cvm::OpCode::CALL, 1);
+            entry.emit_u16(0, 1);
+            entry.emit_u8(2, 1); // argc=2 != callee.arity=1
+
+            cvm::VM vm(false, mode);
+            std::istringstream in;
+            std::ostringstream out;
+            ASSERT_THROWS_CONTAINS(vm.run(entry, {callee}, in, out),
+                                   "Function call arity mismatch");
+        }
+        {
+            // Callee frame must not consume values below its own frame->base
+            cvm::Function target{"target", 1, cvm::Chunk{}};
+            target.chunk.emit_op(cvm::OpCode::GET_LOCAL, 1);
+            target.chunk.emit_u16(0, 1);
+            target.chunk.emit_op(cvm::OpCode::RET, 1);
+
+            cvm::Function caller{"caller", 0, cvm::Chunk{}};
+            // Push nothing in caller frame, then call target(argc=1)
+            caller.chunk.emit_op(cvm::OpCode::CALL, 1);
+            caller.chunk.emit_u16(0, 1);
+            caller.chunk.emit_u8(1, 1);
+            caller.chunk.emit_op(cvm::OpCode::RET, 1);
+
+            cvm::Chunk entry;
+            // Push two values onto script frame before calling caller()
+            entry.emit_op(cvm::OpCode::TRUE, 1);
+            entry.emit_op(cvm::OpCode::TRUE, 1);
+            entry.emit_op(cvm::OpCode::CALL, 1);
+            entry.emit_u16(1, 1);
+            entry.emit_u8(0, 1);
+            entry.emit_op(cvm::OpCode::HALT, 1);
+
+            cvm::VM vm(false, mode);
+            std::istringstream in;
+            std::ostringstream out;
+            ASSERT_THROWS_CONTAINS(vm.run(entry, {target, caller}, in, out),
+                                   "Stack underflow on call");
+        }
     }
+}
+
+TEST("chunk_table_65536_capacity_bounds") {
+    cvm::Chunk c;
+    for (int i = 0; i < 65536; ++i) {
+        uint16_t idx = c.add_constant(cvm::Value::from_int(i));
+        ASSERT_EQ(idx, static_cast<uint16_t>(i));
+    }
+    ASSERT_THROWS_CONTAINS(c.add_constant(cvm::Value::from_int(65536)),
+                           "Constant pool overflow");
+
+    for (int i = 0; i < 65536; ++i) {
+        uint16_t slot = c.add_global("g" + std::to_string(i));
+        ASSERT_EQ(slot, static_cast<uint16_t>(i));
+    }
+    ASSERT_THROWS_CONTAINS(c.add_global("g_overflow"),
+                           "Global variable limit overflow");
+}
+
+TEST("optimizer_double_negation_on_comparisons_preserved") {
+    const std::string src =
+        "let x = 5;\n"
+        "print !!(x < 10);\n"
+        "print !!(x <= 5);\n"
+        "print !!(x > 10);\n"
+        "print !!(x >= 5);\n"
+        "print !!(x == 5);\n"
+        "print !!(x != 5);\n";
+    assert_all_modes(src, "true\ntrue\nfalse\ntrue\ntrue\nfalse\n");
 }
 
 } // namespace

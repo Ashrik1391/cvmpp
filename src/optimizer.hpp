@@ -214,9 +214,11 @@ inline bool peephole_pass(Chunk& chunk) {
 
         if (has_next && next_op == OpCode::NOT) {
             if (op == OpCode::GT)  { out.emit_op(OpCode::LE, line);  changed = true; off = next_off + 1; continue; }
+            if (op == OpCode::LE)  { out.emit_op(OpCode::GT, line);  changed = true; off = next_off + 1; continue; }
             if (op == OpCode::LT)  { out.emit_op(OpCode::GE, line);  changed = true; off = next_off + 1; continue; }
+            if (op == OpCode::GE)  { out.emit_op(OpCode::LT, line);  changed = true; off = next_off + 1; continue; }
             if (op == OpCode::EQ)  { out.emit_op(OpCode::NEQ, line); changed = true; off = next_off + 1; continue; }
-            if (op == OpCode::NOT) { changed = true; off = next_off + 1; continue; }
+            if (op == OpCode::NEQ) { out.emit_op(OpCode::EQ, line);  changed = true; off = next_off + 1; continue; }
         }
 
         if (has_next && is_pure_push(op) && next_op == OpCode::POP) {
@@ -234,7 +236,9 @@ inline bool peephole_pass(Chunk& chunk) {
             fixups.push_back(JumpFixup{new_op_off, old_target, op});
         } else {
             out.emit_op(op, line);
-            if (sz == 3) out.emit_u16(chunk.read_u16(off + 1), line);
+            for (size_t i = 1; i < sz; ++i) {
+                out.emit_u8(chunk.code[off + i], line);
+            }
         }
 
         if (op == OpCode::RET || op == OpCode::JMP || op == OpCode::HALT) unreachable = true;

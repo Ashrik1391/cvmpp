@@ -34,11 +34,19 @@ public:
                 }
                 auto it = ctx.fn_table.find(fn->name);
                 if (it != ctx.fn_table.end()) {
+                    if (it->second.arity != fn->params.size()) {
+                        throw std::runtime_error(
+                            "[line " + std::to_string(s->line) +
+                            "] Compile error: Cannot redefine function '" + fn->name +
+                            "' with a different arity (expected " +
+                            std::to_string(it->second.arity) + ", got " +
+                            std::to_string(fn->params.size()) + ")");
+                    }
                     uint16_t id = it->second.id;
                     it->second.arity = static_cast<uint8_t>(fn->params.size());
                     ctx.functions[id].arity = static_cast<uint8_t>(fn->params.size());
                 } else {
-                    if (ctx.functions.size() >= UINT16_MAX) {
+                    if (ctx.functions.size() > UINT16_MAX) {
                         throw std::runtime_error("Function table overflow");
                     }
                     uint16_t id = static_cast<uint16_t>(ctx.functions.size());
@@ -148,7 +156,7 @@ private:
     uint16_t register_global(const std::string& name, CompileCtx& ctx) const {
         auto it = ctx.globals.find(name);
         if (it != ctx.globals.end()) return it->second;
-        if (ctx.global_names.size() >= UINT16_MAX) {
+        if (ctx.global_names.size() > UINT16_MAX) {
             throw std::runtime_error("Global variable limit overflow");
         }
         uint16_t slot = static_cast<uint16_t>(ctx.global_names.size());
@@ -173,7 +181,7 @@ private:
                                          "' already declared in this scope");
             }
         }
-        if (scope.locals.size() >= UINT16_MAX) {
+        if (scope.locals.size() > UINT16_MAX) {
             throw std::runtime_error("Too many local variables in function");
         }
         scope.locals.push_back(Local{name, scope.depth});
@@ -278,6 +286,7 @@ private:
                 for (const auto& arg : c.args) compile_expr(*arg, chunk, ctx, scope);
                 chunk.emit_op(OpCode::CALL, e.line);
                 chunk.emit_u16(it->second.id, e.line);
+                chunk.emit_u8(static_cast<uint8_t>(c.args.size()), e.line);
             }
         }, e.node);
     }

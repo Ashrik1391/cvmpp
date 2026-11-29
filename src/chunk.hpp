@@ -92,8 +92,9 @@ inline constexpr size_t opcode_size(OpCode op) {
         case OpCode::JMP:
         case OpCode::JMP_IF_FALSE:
         case OpCode::LOOP:
-        case OpCode::CALL:
             return 3;
+        case OpCode::CALL:
+            return 4;
         default:
             return 1;
     }
@@ -149,8 +150,8 @@ struct Chunk {
             auto it = const_cache_.find(v);
             if (it != const_cache_.end()) return it->second;
         }
-        if (constants.size() >= UINT16_MAX) {
-            throw std::runtime_error("Constant pool overflow (>65535)");
+        if (constants.size() > UINT16_MAX) {
+            throw std::runtime_error("Constant pool overflow");
         }
         uint16_t idx = static_cast<uint16_t>(constants.size());
         constants.push_back(v);
@@ -165,7 +166,7 @@ struct Chunk {
         sync_global_cache();
         auto it = global_cache_.find(name);
         if (it != global_cache_.end()) return it->second;
-        if (global_names.size() >= UINT16_MAX) {
+        if (global_names.size() > UINT16_MAX) {
             throw std::runtime_error("Global variable limit overflow");
         }
         uint16_t slot = static_cast<uint16_t>(global_names.size());
@@ -239,10 +240,11 @@ struct Chunk {
         };
         auto with_call = [&](const char* name) {
             uint16_t id = read_u16(offset + 1);
+            uint8_t argc = (offset + 3 < code.size()) ? code[offset + 3] : 0;
             os << std::left << std::setw(14) << name << std::right << std::setw(4) << id;
             if (fn_names && id < fn_names->size()) os << " (" << (*fn_names)[id] << ")";
-            os << "\n";
-            return offset + 3;
+            os << " argc=" << static_cast<unsigned>(argc) << "\n";
+            return offset + 4;
         };
         auto with_jump = [&](const char* name, int sign) {
             uint16_t jump = read_u16(offset + 1);

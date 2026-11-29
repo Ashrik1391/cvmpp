@@ -118,6 +118,29 @@ private:
         throw std::runtime_error(oss.str());
     }
 
+    const Function& validate_call(uint16_t fn_id, uint8_t argc,
+                                  const std::vector<Function>& functions,
+                                  CallFrame* frame, size_t ip) const {
+        if (fn_id >= functions.size()) {
+            frame->ip = ip;
+            runtime_error("Invalid function id");
+        }
+        if (frames_.size() >= MAX_CALL_DEPTH) {
+            frame->ip = ip;
+            runtime_error("Stack overflow (max call depth exceeded)");
+        }
+        const Function& fn = functions[fn_id];
+        if (argc != fn.arity) {
+            frame->ip = ip;
+            runtime_error("Function call arity mismatch");
+        }
+        if (stack_.size() < frame->base || stack_.size() - frame->base < fn.arity) {
+            frame->ip = ip;
+            runtime_error("Stack underflow on call");
+        }
+        return fn;
+    }
+
     void run_switch(const std::vector<Function>& functions, std::istream& in, std::ostream& out) {
         std::vector<std::string> fn_names;
         if (trace_) {
@@ -138,6 +161,10 @@ private:
         };
 
         auto fail = [&](const std::string& msg) { frame->ip = ip; runtime_error(msg); };
+        auto read_u8 = [&]() -> uint8_t {
+            if (ip >= code_len) fail("Truncated u8 operand");
+            return code[ip++];
+        };
         auto read_u16 = [&]() -> uint16_t {
             if (ip + 2 > code_len) fail("Truncated u16 operand");
             uint16_t val = static_cast<uint16_t>((static_cast<uint16_t>(code[ip]) << 8) | code[ip + 1]);
@@ -266,10 +293,8 @@ private:
 
                 case OpCode::CALL: {
                     uint16_t fn_id = read_u16();
-                    if (fn_id >= functions.size()) fail("Invalid function id");
-                    if (frames_.size() >= MAX_CALL_DEPTH) fail("Stack overflow (max call depth exceeded)");
-                    const Function& fn = functions[fn_id];
-                    if (stack_.size() < fn.arity) fail("Stack underflow on call");
+                    uint8_t argc = read_u8();
+                    const Function& fn = validate_call(fn_id, argc, functions, frame, ip);
                     frame->ip = ip;
                     size_t new_base = stack_.size() - fn.arity;
                     frames_.push_back(CallFrame{&fn.chunk, 0, new_base, fn.name});
@@ -344,6 +369,10 @@ private:
         };
 
         auto fail = [&](const std::string& msg) { frame->ip = ip; runtime_error(msg); };
+        auto read_u8 = [&]() -> uint8_t {
+            if (ip >= code_len) fail("Truncated u8 operand");
+            return code[ip++];
+        };
         auto read_u16 = [&]() -> uint16_t {
             if (ip + 2 > code_len) fail("Truncated u16 operand");
             uint16_t val = static_cast<uint16_t>((static_cast<uint16_t>(code[ip]) << 8) | code[ip + 1]);
@@ -474,10 +503,8 @@ private:
 
         L_CALL: {
             uint16_t fn_id = read_u16();
-            if (fn_id >= functions.size()) fail("Invalid function id");
-            if (frames_.size() >= MAX_CALL_DEPTH) fail("Stack overflow (max call depth exceeded)");
-            const Function& fn = functions[fn_id];
-            if (stack_.size() < fn.arity) fail("Stack underflow on call");
+            uint8_t argc = read_u8();
+            const Function& fn = validate_call(fn_id, argc, functions, frame, ip);
             frame->ip = ip;
             size_t new_base = stack_.size() - fn.arity;
             frames_.push_back(CallFrame{&fn.chunk, 0, new_base, fn.name});

@@ -34,6 +34,20 @@ private:
         ~DepthGuard() { --depth; }
     };
 
+    struct ChainDepthGuard {
+        int& depth;
+        int added = 0;
+        explicit ChainDepthGuard(int& d) : depth(d) {}
+        void step(const Token& tok, const Parser& p) {
+            if (++depth > MAX_PARSE_DEPTH) {
+                --depth;
+                p.error(tok, "Maximum nesting depth exceeded");
+            }
+            ++added;
+        }
+        ~ChainDepthGuard() { depth -= added; }
+    };
+
     const std::vector<Token>& tokens_;
     size_t current_ = 0;
     int depth_ = 0;
@@ -152,6 +166,7 @@ private:
         StmtPtr else_branch = nullptr;
         if (match(TokenKind::Else)) {
             if (match(TokenKind::If)) {
+                DepthGuard guard(depth_, previous(), *this);
                 else_branch = parse_if();
             } else {
                 else_branch = parse_block();
@@ -183,9 +198,11 @@ private:
     }
 
     ExprPtr parse_equality() {
+        ChainDepthGuard chain(depth_);
         ExprPtr expr = parse_comparison();
         while (match(TokenKind::EqualEqual) || match(TokenKind::BangEqual)) {
             Token op = previous();
+            chain.step(op, *this);
             ExprPtr right = parse_comparison();
             expr = std::make_unique<Expr>(Expr{op.line, BinaryExpr{op.kind, std::move(expr), std::move(right)}});
         }
@@ -193,10 +210,12 @@ private:
     }
 
     ExprPtr parse_comparison() {
+        ChainDepthGuard chain(depth_);
         ExprPtr expr = parse_term();
         while (match(TokenKind::Less) || match(TokenKind::LessEqual) ||
                match(TokenKind::Greater) || match(TokenKind::GreaterEqual)) {
             Token op = previous();
+            chain.step(op, *this);
             ExprPtr right = parse_term();
             expr = std::make_unique<Expr>(Expr{op.line, BinaryExpr{op.kind, std::move(expr), std::move(right)}});
         }
@@ -204,9 +223,11 @@ private:
     }
 
     ExprPtr parse_term() {
+        ChainDepthGuard chain(depth_);
         ExprPtr expr = parse_factor();
         while (match(TokenKind::Plus) || match(TokenKind::Minus)) {
             Token op = previous();
+            chain.step(op, *this);
             ExprPtr right = parse_factor();
             expr = std::make_unique<Expr>(Expr{op.line, BinaryExpr{op.kind, std::move(expr), std::move(right)}});
         }
@@ -214,9 +235,11 @@ private:
     }
 
     ExprPtr parse_factor() {
+        ChainDepthGuard chain(depth_);
         ExprPtr expr = parse_unary();
         while (match(TokenKind::Star) || match(TokenKind::Slash) || match(TokenKind::Percent)) {
             Token op = previous();
+            chain.step(op, *this);
             ExprPtr right = parse_unary();
             expr = std::make_unique<Expr>(Expr{op.line, BinaryExpr{op.kind, std::move(expr), std::move(right)}});
         }

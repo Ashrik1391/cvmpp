@@ -7,7 +7,7 @@ A compact, header-only C++20 stack-based bytecode compiler and virtual machine w
 - **Lexing & Recursive-Descent Parsing** into a `std::variant`-based AST ([lexer.hpp](src/lexer.hpp), [parser.hpp](src/parser.hpp), [ast.hpp](src/ast.hpp))
 - **Two-Stage Optimizer** ([optimizer.hpp](src/optimizer.hpp)):
   - **AST pass**: overflow-safe 64-bit integer and boolean constant folding, plus dead `if`/`while` branch elimination
-  - **Bytecode peephole pass** (up to 8 fixpoint iterations): negation fusion (`GT+NOT -> LE`, `LT+NOT -> GE`, `EQ+NOT -> NEQ`, `NOT+NOT` elimination), pure-push + `POP` removal, unreachable code elimination after `RET`/`JMP`/`HALT`, jump target remapping, and unreferenced constant compaction (with hash-indexed constant-pool deduplication during codegen)
+  - **Bytecode peephole pass** (up to 8 fixpoint iterations): negation fusion (`GT+NOT -> LE`, `LE+NOT -> GT`, `LT+NOT -> GE`, `GE+NOT -> LT`, `EQ+NOT -> NEQ`, `NEQ+NOT -> EQ`), pure-push + `POP` removal, unreachable code elimination after `RET`/`JMP`/`HALT`, jump target remapping, and unreferenced constant compaction (with hash-indexed constant-pool deduplication during codegen)
 - **Stack VM** ([vm.hpp](src/vm.hpp)):
   - Tagged `Value` representation (`nil`, 64-bit signed `int`, `bool`)
   - First-order functions with call frames (`MAX_CALL_DEPTH = 1024`)
@@ -173,7 +173,7 @@ Multi-byte `u16` operands are encoded in big-endian order.
 | `JMP` | `0x16` | `OP_JMP` | 3 B | `u16 off` | `ip += off` |
 | `JMP_IF_FALSE` | `0x17` | `OP_JMP_IF_FALSE` | 3 B | `u16 off` | `cond ->`; if `!cond` (bool), `ip += off` |
 | `LOOP` | `0x18` | `OP_LOOP` | 3 B | `u16 off` | `ip -= off` |
-| `CALL` | `0x19` | `OP_CALL` | 3 B | `u16 fn_id` | pushes `CallFrame` for `functions[fn_id]` (`base = stack.size() - arity`) |
+| `CALL` | `0x19` | `OP_CALL` | 4 B | `u16 fn_id, u8 argc` | checks `argc == fn.arity`, pushes `CallFrame` for `functions[fn_id]` (`base = stack.size() - arity`) |
 | `RET` | `0x1A` | `OP_RET` | 1 B | — | `v ->`; pops frame, resets stack to `base`, pushes `v` |
 | `INPUT` | `0x1B` | `OP_INPUT` | 1 B | — | `-> int` read from input stream |
 | `PRINT` | `0x1C` | `OP_PRINT` | 1 B | — | `v ->`; prints `v` followed by `\n` |
