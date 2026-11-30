@@ -15,14 +15,92 @@ namespace cvm {
 
 class Compiler {
 public:
-    Chunk compile(const std::vector<StmtPtr>& stmts, bool repl_print_expr = false,
-                  bool enable_opt = true) {
+    Chunk compile(const std::vector<StmtPtr>& stmts, bool repl_print_expr = false) {
+        CompileCtx ctx = prepare_context(stmts, repl_print_expr);
+
+        for (const auto& s : stmts) {
+            if (auto* fn = std::get_if<FnDeclStmt>(&s->node)) {
+                compile_function(*fn, s->line, ctx);
+            }
+        }
+
+        Chunk entry;
+        entry.replace_global_names(ctx.global_names);
+        ScopeState top_scope{/*in_function=*/false, /*depth=*/0, {}};
+
+        size_t non_fn_count = 0;
+        for (const auto& s : stmts) {
+            if (!std::holds_alternative<FnDeclStmt>(s->node)) ++non_fn_count;
+        }
+
+        for (const auto& s : stmts) {
+            if (std::holds_alternative<FnDeclStmt>(s->node)) continue;
+            bool auto_print = repl_print_expr && non_fn_count == 1 &&
+                              std::holds_alternative<ExprStmt>(s->node);
+            compile_stmt(*s, entry, ctx, top_scope, auto_print);
+        }
+
+        entry.replace_global_names(ctx.global_names);
+        int last_line = stmts.empty() ? 1 : stmts.back()->line;
+        entry.emit_op(OpCode::HALT, last_line);
+
+        for (auto& f : ctx.functions) f.chunk.replace_global_names(ctx.global_names);
+
+        globals_ = std::move(ctx.globals);
+        global_names_ = std::move(ctx.global_names);
+        fn_table_ = std::move(ctx.fn_table);
+        functions_ = std::move(ctx.functions);
+
+        return entry;
+    }
+
+    // Constant folding preserves all statements and name references, so
+    // the compiler checks every branch during ordinary bytecode generation.
+    Chunk compile_program(std::vector<StmtPtr>& stmts, bool repl_print_expr = false,
+                          bool enable_opt = true) {
+        if (enable_opt) optimize_ast(stmts);
+        return compile(stmts, repl_print_expr);
+    }
+
+    const std::vector<Function>& functions() const { return functions_; }
+
+    std::vector<std::string> function_names() const {
+        std::vector<std::string> names;
+        names.reserve(functions_.size());
+        for (const auto& f : functions_) names.push_back(f.name);
+        return names;
+    }
+
+    void reset() {
+        globals_.clear();
+        global_names_.clear();
+        fn_table_.clear();
+        functions_.clear();
+    }
+
+private:
+    struct FnSig { uint16_t id; uint8_t arity; };
+    struct Local { std::string name; int depth; };
+    struct ScopeState { bool in_function = false; int depth = 0; std::vector<Local> locals; };
+
+    struct CompileCtx {
+        std::unordered_map<std::string, uint16_t> globals;
+        std::vector<std::string> global_names;
+        std::unordered_map<std::string, FnSig> fn_table;
+        std::vector<Function> functions;
+    };
+
+    std::unordered_map<std::string, uint16_t> globals_;
+    std::vector<std::string> global_names_;
+    std::unordered_map<std::string, FnSig> fn_table_;
+    std::vector<Function> functions_;
+
+    CompileCtx prepare_context(const std::vector<StmtPtr>& stmts, bool repl_print_expr) const {
         CompileCtx ctx;
         ctx.globals = globals_;
         ctx.global_names = global_names_;
         ctx.fn_table = fn_table_;
         ctx.functions = functions_;
-        ctx.enable_opt = enable_opt;
 
         std::unordered_set<std::string> defined_in_unit;
         std::unordered_set<std::string> globals_in_unit;
@@ -63,77 +141,8 @@ public:
             }
         }
 
-        for (const auto& s : stmts) {
-            if (auto* fn = std::get_if<FnDeclStmt>(&s->node)) {
-                compile_function(*fn, s->line, ctx);
-            }
-        }
-
-        Chunk entry;
-        entry.global_names = ctx.global_names;
-        ScopeState top_scope{/*in_function=*/false, /*depth=*/0, {}};
-
-        size_t non_fn_count = 0;
-        for (const auto& s : stmts) {
-            if (!std::holds_alternative<FnDeclStmt>(s->node)) ++non_fn_count;
-        }
-
-        for (const auto& s : stmts) {
-            if (std::holds_alternative<FnDeclStmt>(s->node)) continue;
-            bool auto_print = repl_print_expr && non_fn_count == 1 &&
-                              std::holds_alternative<ExprStmt>(s->node);
-            compile_stmt(*s, entry, ctx, top_scope, auto_print);
-        }
-
-        entry.global_names = ctx.global_names;
-        int last_line = stmts.empty() ? 1 : stmts.back()->line;
-        entry.emit_op(OpCode::HALT, last_line);
-
-        if (enable_opt) optimize_chunk(entry);
-
-        for (auto& f : ctx.functions) f.chunk.global_names = ctx.global_names;
-
-        globals_ = std::move(ctx.globals);
-        global_names_ = std::move(ctx.global_names);
-        fn_table_ = std::move(ctx.fn_table);
-        functions_ = std::move(ctx.functions);
-
-        return entry;
+        return ctx;
     }
-
-    const std::vector<Function>& functions() const { return functions_; }
-
-    std::vector<std::string> function_names() const {
-        std::vector<std::string> names;
-        names.reserve(functions_.size());
-        for (const auto& f : functions_) names.push_back(f.name);
-        return names;
-    }
-
-    void reset() {
-        globals_.clear();
-        global_names_.clear();
-        fn_table_.clear();
-        functions_.clear();
-    }
-
-private:
-    struct FnSig { uint16_t id; uint8_t arity; };
-    struct Local { std::string name; int depth; };
-    struct ScopeState { bool in_function = false; int depth = 0; std::vector<Local> locals; };
-
-    struct CompileCtx {
-        std::unordered_map<std::string, uint16_t> globals;
-        std::vector<std::string> global_names;
-        std::unordered_map<std::string, FnSig> fn_table;
-        std::vector<Function> functions;
-        bool enable_opt = true;
-    };
-
-    std::unordered_map<std::string, uint16_t> globals_;
-    std::vector<std::string> global_names_;
-    std::unordered_map<std::string, FnSig> fn_table_;
-    std::vector<Function> functions_;
 
     std::optional<uint16_t> resolve_local(const std::string& name, const ScopeState& scope) const {
         for (int i = static_cast<int>(scope.locals.size()) - 1; i >= 0; --i) {
@@ -165,12 +174,6 @@ private:
         return slot;
     }
 
-    uint16_t declare_global(const std::string& name, Chunk& chunk, CompileCtx& ctx) const {
-        uint16_t slot = register_global(name, ctx);
-        chunk.add_global(name);
-        return slot;
-    }
-
     void declare_local(const std::string& name, int line, ScopeState& scope) const {
         for (int i = static_cast<int>(scope.locals.size()) - 1; i >= 0; --i) {
             const auto& loc = scope.locals[static_cast<size_t>(i)];
@@ -198,7 +201,7 @@ private:
     void compile_function(const FnDeclStmt& fn, int line, CompileCtx& ctx) const {
         uint16_t id = ctx.fn_table.at(fn.name).id;
         Chunk fn_chunk;
-        fn_chunk.global_names = ctx.global_names;
+        fn_chunk.replace_global_names(ctx.global_names);
 
         ScopeState scope{/*in_function=*/true, /*depth=*/1, {}};
         for (const auto& param : fn.params) declare_local(param, line, scope);
@@ -210,7 +213,6 @@ private:
 
         fn_chunk.emit_op(OpCode::NIL, line);
         fn_chunk.emit_op(OpCode::RET, line);
-        if (ctx.enable_opt) optimize_chunk(fn_chunk);
         ctx.functions[id].chunk = std::move(fn_chunk);
     }
 
@@ -218,7 +220,7 @@ private:
                       const ScopeState& scope) const {
         std::visit(Overloaded{
             [&](const IntLit& n) {
-                uint16_t idx = chunk.add_constant(Value::from_int(n.value), ctx.enable_opt);
+                uint16_t idx = chunk.add_constant(Value::from_int(n.value));
                 chunk.emit_op(OpCode::CONST, e.line);
                 chunk.emit_u16(idx, e.line);
             },
@@ -252,20 +254,11 @@ private:
                     case TokenKind::Slash:        chunk.emit_op(OpCode::DIV, e.line); break;
                     case TokenKind::Percent:      chunk.emit_op(OpCode::MOD, e.line); break;
                     case TokenKind::EqualEqual:   chunk.emit_op(OpCode::EQ, e.line); break;
-                    case TokenKind::BangEqual:
-                        chunk.emit_op(OpCode::EQ, e.line);
-                        chunk.emit_op(OpCode::NOT, e.line);
-                        break;
+                    case TokenKind::BangEqual: chunk.emit_op(OpCode::NEQ, e.line); break;
                     case TokenKind::Less:         chunk.emit_op(OpCode::LT, e.line); break;
-                    case TokenKind::LessEqual:
-                        chunk.emit_op(OpCode::GT, e.line);
-                        chunk.emit_op(OpCode::NOT, e.line);
-                        break;
+                    case TokenKind::LessEqual: chunk.emit_op(OpCode::LE, e.line); break;
                     case TokenKind::Greater:      chunk.emit_op(OpCode::GT, e.line); break;
-                    case TokenKind::GreaterEqual:
-                        chunk.emit_op(OpCode::LT, e.line);
-                        chunk.emit_op(OpCode::NOT, e.line);
-                        break;
+                    case TokenKind::GreaterEqual: chunk.emit_op(OpCode::GE, e.line); break;
                     default:
                         throw std::runtime_error("[line " + std::to_string(e.line) +
                                                  "] Compile error: unsupported binary operator");
@@ -312,7 +305,7 @@ private:
                 if (scope.depth > 0) {
                     declare_local(l.name, s.line, scope);
                 } else {
-                    uint16_t slot = declare_global(l.name, chunk, ctx);
+                    uint16_t slot = resolve_global(l.name, s.line, ctx);
                     chunk.emit_op(OpCode::SET_GLOBAL, s.line);
                     chunk.emit_u16(slot, s.line);
                 }

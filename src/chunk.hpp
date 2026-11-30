@@ -6,8 +6,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
+#include <utility>
 
 namespace cvm {
 
@@ -32,14 +32,6 @@ struct Value {
         return kind == o.kind && payload == o.payload;
     }
     constexpr bool operator!=(const Value& o) const { return !(*this == o); }
-};
-
-struct ValueHash {
-    size_t operator()(const Value& v) const noexcept {
-        size_t h1 = std::hash<uint8_t>{}(static_cast<uint8_t>(v.kind));
-        size_t h2 = std::hash<int64_t>{}(v.payload);
-        return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
-    }
 };
 
 inline std::ostream& operator<<(std::ostream& os, const Value& v) {
@@ -103,12 +95,17 @@ inline constexpr size_t opcode_size(OpCode op) {
 struct Chunk {
     std::vector<uint8_t> code;
     std::vector<int> lines;
-    std::vector<Value> constants;
-    std::vector<std::string> global_names;
-    std::unordered_map<Value, uint16_t, ValueHash> const_cache_;
-    size_t indexed_consts_ = 0;
-    std::unordered_map<std::string, uint16_t> global_cache_;
-    size_t indexed_globals_ = 0;
+private:
+    std::vector<Value> constants_;
+    std::vector<std::string> global_names_;
+public:
+    const std::vector<Value>& constants() const noexcept { return constants_; }
+    const std::vector<std::string>& global_names() const noexcept { return global_names_; }
+
+    void replace_global_names(std::vector<std::string> names) {
+        if (names.size() > size_t{UINT16_MAX} + 1) throw std::runtime_error("Global variable limit overflow");
+        global_names_ = std::move(names);
+    }
 
     void emit_u8(uint8_t byte, int line) {
         code.push_back(byte);
@@ -124,56 +121,13 @@ struct Chunk {
         emit_u8(static_cast<uint8_t>(val & 0xFF), line);
     }
 
-    void sync_const_cache() {
-        if (constants.size() < indexed_consts_) {
-            const_cache_.clear();
-            indexed_consts_ = 0;
-        }
-        for (; indexed_consts_ < constants.size(); ++indexed_consts_) {
-            const_cache_.emplace(constants[indexed_consts_], static_cast<uint16_t>(indexed_consts_));
-        }
-    }
-
-    void sync_global_cache() {
-        if (global_names.size() < indexed_globals_) {
-            global_cache_.clear();
-            indexed_globals_ = 0;
-        }
-        for (; indexed_globals_ < global_names.size(); ++indexed_globals_) {
-            global_cache_.emplace(global_names[indexed_globals_], static_cast<uint16_t>(indexed_globals_));
-        }
-    }
-
-    uint16_t add_constant(Value v, bool dedup = true) {
-        if (dedup) {
-            sync_const_cache();
-            auto it = const_cache_.find(v);
-            if (it != const_cache_.end()) return it->second;
-        }
-        if (constants.size() > UINT16_MAX) {
+    // Each literal gets its own slot. No deduplication or cache is needed.
+    uint16_t add_constant(Value v) {
+        if (constants_.size() > UINT16_MAX)
             throw std::runtime_error("Constant pool overflow");
-        }
-        uint16_t idx = static_cast<uint16_t>(constants.size());
-        constants.push_back(v);
-        if (dedup) {
-            const_cache_.emplace(v, idx);
-            indexed_consts_ = constants.size();
-        }
+        uint16_t idx = static_cast<uint16_t>(constants_.size());
+        constants_.push_back(v);
         return idx;
-    }
-
-    uint16_t add_global(const std::string& name) {
-        sync_global_cache();
-        auto it = global_cache_.find(name);
-        if (it != global_cache_.end()) return it->second;
-        if (global_names.size() > UINT16_MAX) {
-            throw std::runtime_error("Global variable limit overflow");
-        }
-        uint16_t slot = static_cast<uint16_t>(global_names.size());
-        global_names.push_back(name);
-        global_cache_.emplace(global_names.back(), slot);
-        indexed_globals_ = global_names.size();
-        return slot;
     }
 
     size_t emit_jump(OpCode op, int line) {
@@ -184,6 +138,9 @@ struct Chunk {
     }
 
     void patch_jump(size_t operand_offset) {
+        if (operand_offset > code.size() || code.size() - operand_offset < 2) {
+            throw std::runtime_error("Invalid jump operand offset");
+        }
         size_t jump = code.size() - (operand_offset + 2);
         if (jump > UINT16_MAX) {
             throw std::runtime_error("Jump distance exceeds 16-bit offset");
@@ -193,6 +150,7 @@ struct Chunk {
     }
 
     void emit_loop(size_t loop_start, int line) {
+        if (loop_start > code.size()) throw std::runtime_error("Invalid loop offset");
         emit_op(OpCode::LOOP, line);
         size_t jump = (code.size() + 2) - loop_start;
         if (jump > UINT16_MAX) {
@@ -202,12 +160,62 @@ struct Chunk {
     }
 
     uint16_t read_u16(size_t offset) const {
+        if (offset > code.size() || code.size() - offset < 2) {
+            throw std::runtime_error("Truncated u16 operand");
+        }
         return static_cast<uint16_t>((static_cast<uint16_t>(code[offset]) << 8) |
                                      static_cast<uint16_t>(code[offset + 1]));
     }
 
+    // Structural validation is shared by the VM, optimizer and disassembler.
+    // Falling off the end of a top-level chunk is permitted; function frames
+    // must still terminate with RET (enforced by the VM).
+    OpCode validate_instruction(size_t offset) const {
+        if (offset >= code.size()) throw std::runtime_error("Instruction offset out of bounds");
+        if (lines.size() != code.size()) throw std::runtime_error("Invalid bytecode line table");
+        auto byte = code[offset];
+        if (byte > static_cast<uint8_t>(OpCode::HALT)) throw std::runtime_error("Unknown opcode");
+        auto op = static_cast<OpCode>(byte);
+        if (opcode_size(op) > code.size() - offset) {
+            if (op == OpCode::CALL && code.size() - offset == 3)
+                throw std::runtime_error("Truncated u8 operand");
+            throw std::runtime_error("Truncated u16 operand");
+        }
+        if (op == OpCode::CONST && read_u16(offset + 1) >= constants_.size())
+            throw std::runtime_error("Constant index out of bounds");
+        return op;
+    }
+
+    void validate_structure() const {
+        if (lines.size() != code.size()) throw std::runtime_error("Invalid bytecode line table");
+        std::vector<bool> boundary(code.size() + 1, false);
+        for (size_t off = 0; off < code.size();) {
+            boundary[off] = true;
+            off += opcode_size(validate_instruction(off));
+        }
+        boundary[code.size()] = true;
+        for (size_t off = 0; off < code.size();) {
+            auto op = static_cast<OpCode>(code[off]);
+            if (op == OpCode::JMP || op == OpCode::JMP_IF_FALSE || op == OpCode::LOOP) {
+                size_t next = off + 3;
+                size_t dist = read_u16(off + 1);
+                size_t target;
+                if (op == OpCode::LOOP) {
+                    if (dist > next) throw std::runtime_error("Invalid loop offset");
+                    target = next - dist;
+                } else {
+                    if (dist > code.size() - next) throw std::runtime_error("Jump target out of bounds");
+                    target = next + dist;
+                }
+                if (!boundary[target]) throw std::runtime_error("Jump target is not an instruction boundary");
+            }
+            off += opcode_size(op);
+        }
+    }
+
     size_t disassemble_instruction(size_t offset, std::ostream& os,
                                    const std::vector<std::string>* fn_names = nullptr) const {
+        auto op = validate_instruction(offset);
         os << std::setw(4) << std::setfill('0') << offset << std::setfill(' ') << "  ";
         if (offset > 0 && lines[offset] == lines[offset - 1]) {
             os << "   | ";
@@ -215,7 +223,6 @@ struct Chunk {
             os << std::setw(4) << lines[offset] << " ";
         }
 
-        auto op = static_cast<OpCode>(code[offset]);
         auto simple = [&](const char* name) {
             os << name << "\n";
             return offset + 1;
@@ -228,13 +235,13 @@ struct Chunk {
         auto with_const = [&](const char* name) {
             uint16_t idx = read_u16(offset + 1);
             os << std::left << std::setw(14) << name << std::right
-               << std::setw(4) << idx << " (" << constants[idx] << ")\n";
+               << std::setw(4) << idx << " (" << constants_[idx] << ")\n";
             return offset + 3;
         };
         auto with_global = [&](const char* name) {
             uint16_t slot = read_u16(offset + 1);
             os << std::left << std::setw(14) << name << std::right << std::setw(4) << slot;
-            if (slot < global_names.size()) os << " (" << global_names[slot] << ")";
+            if (slot < global_names_.size()) os << " (" << global_names_[slot] << ")";
             os << "\n";
             return offset + 3;
         };
@@ -293,6 +300,7 @@ struct Chunk {
 
     void disassemble(std::string_view title, std::ostream& os = std::cout,
                      const std::vector<std::string>* fn_names = nullptr) const {
+        validate_structure();
         os << "== " << title << " (" << code.size() << " bytes) ==\n";
         for (size_t offset = 0; offset < code.size();) {
             offset = disassemble_instruction(offset, os, fn_names);
