@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <utility>
 
 namespace cvm {
 
@@ -12,7 +13,13 @@ class Parser {
 public:
     static constexpr int MAX_PARSE_DEPTH = 512;
 
-    explicit Parser(const std::vector<Token>& tokens) : tokens_(tokens) {}
+    explicit Parser(std::vector<Token> tokens) : tokens_(std::move(tokens)) {
+        if (tokens_.empty() || tokens_.back().kind != TokenKind::Eof)
+            throw std::runtime_error("Invalid token stream: missing EOF");
+        for (size_t i = 0; i + 1 < tokens_.size(); ++i)
+            if (tokens_[i].kind == TokenKind::Eof)
+                throw std::runtime_error("Invalid token stream: premature EOF");
+    }
 
     std::vector<StmtPtr> parse() {
         std::vector<StmtPtr> stmts;
@@ -48,7 +55,7 @@ private:
         ~ChainDepthGuard() { depth -= added; }
     };
 
-    const std::vector<Token>& tokens_;
+    std::vector<Token> tokens_;
     size_t current_ = 0;
     int depth_ = 0;
 

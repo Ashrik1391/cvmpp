@@ -142,9 +142,11 @@ inline void fold_stmt(StmtPtr& stmt) {
         fold_stmt(ifs->else_branch);
         if (auto* b = std::get_if<BoolLit>(&ifs->cond->node)) {
             if (b->value) {
-                stmt = std::move(ifs->then_branch);
+                auto replacement = std::move(ifs->then_branch);
+                stmt = std::move(replacement);
             } else if (ifs->else_branch) {
-                stmt = std::move(ifs->else_branch);
+                auto replacement = std::move(ifs->else_branch);
+                stmt = std::move(replacement);
             } else {
                 stmt = std::make_unique<Stmt>(Stmt{line, BlockStmt{{}}});
             }
@@ -162,7 +164,7 @@ inline void fold_stmt(StmtPtr& stmt) {
 
 inline bool is_pure_push(OpCode op) {
     return op == OpCode::CONST || op == OpCode::TRUE || op == OpCode::FALSE ||
-           op == OpCode::NIL || op == OpCode::GET_LOCAL || op == OpCode::GET_GLOBAL;
+           op == OpCode::NIL; // Loads can trap, so they are not removable.
 }
 
 inline bool peephole_pass(Chunk& chunk) {
@@ -185,8 +187,8 @@ inline bool peephole_pass(Chunk& chunk) {
     struct JumpFixup { size_t new_operand_off; size_t old_target; OpCode op; };
 
     Chunk out;
-    out.constants = chunk.constants;
-    out.global_names = chunk.global_names;
+    out.replace_constants(chunk.constants());
+    out.replace_global_names(chunk.global_names());
 
     std::unordered_map<size_t, size_t> old_to_new;
     std::vector<JumpFixup> fixups;
@@ -261,9 +263,9 @@ inline bool peephole_pass(Chunk& chunk) {
 }
 
 inline void compact_constants(Chunk& chunk) {
-    if (chunk.constants.empty() || chunk.code.empty()) return;
+    if (chunk.constants().empty() || chunk.code.empty()) return;
 
-    std::vector<bool> used(chunk.constants.size(), false);
+    std::vector<bool> used(chunk.constants().size(), false);
     for (size_t off = 0; off < chunk.code.size();) {
         auto op = static_cast<OpCode>(chunk.code[off]);
         if (op == OpCode::CONST) {
@@ -273,16 +275,16 @@ inline void compact_constants(Chunk& chunk) {
         off += opcode_size(op);
     }
 
-    std::vector<uint16_t> remap(chunk.constants.size(), 0);
+    std::vector<uint16_t> remap(chunk.constants().size(), 0);
     std::vector<Value> compacted;
-    compacted.reserve(chunk.constants.size());
-    for (size_t i = 0; i < chunk.constants.size(); ++i) {
+    compacted.reserve(chunk.constants().size());
+    for (size_t i = 0; i < chunk.constants().size(); ++i) {
         if (used[i]) {
             remap[i] = static_cast<uint16_t>(compacted.size());
-            compacted.push_back(chunk.constants[i]);
+            compacted.push_back(chunk.constants()[i]);
         }
     }
-    if (compacted.size() == chunk.constants.size()) return;
+    if (compacted.size() == chunk.constants().size()) return;
 
     for (size_t off = 0; off < chunk.code.size();) {
         auto op = static_cast<OpCode>(chunk.code[off]);
@@ -296,9 +298,7 @@ inline void compact_constants(Chunk& chunk) {
         }
         off += opcode_size(op);
     }
-    chunk.constants = std::move(compacted);
-    chunk.const_cache_.clear();
-    chunk.indexed_consts_ = 0;
+    chunk.replace_constants(std::move(compacted));
 }
 
 } // namespace detail
@@ -308,10 +308,12 @@ inline void optimize_ast(std::vector<StmtPtr>& program) {
 }
 
 inline void optimize_chunk(Chunk& chunk) {
+    chunk.validate_structure();
     for (int iter = 0; iter < 8; ++iter) {
         if (!detail::peephole_pass(chunk)) break;
     }
     detail::compact_constants(chunk);
+    chunk.validate_structure();
 }
 
 } // namespace cvm

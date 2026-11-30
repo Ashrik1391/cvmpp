@@ -17,6 +17,93 @@ class Compiler {
 public:
     Chunk compile(const std::vector<StmtPtr>& stmts, bool repl_print_expr = false,
                   bool enable_opt = true) {
+        CompileCtx ctx = prepare_context(stmts, repl_print_expr, enable_opt);
+
+        for (const auto& s : stmts) {
+            if (auto* fn = std::get_if<FnDeclStmt>(&s->node)) {
+                compile_function(*fn, s->line, ctx);
+            }
+        }
+
+        Chunk entry;
+        entry.replace_global_names(ctx.global_names);
+        ScopeState top_scope{/*in_function=*/false, /*depth=*/0, {}};
+
+        size_t non_fn_count = 0;
+        for (const auto& s : stmts) {
+            if (!std::holds_alternative<FnDeclStmt>(s->node)) ++non_fn_count;
+        }
+
+        for (const auto& s : stmts) {
+            if (std::holds_alternative<FnDeclStmt>(s->node)) continue;
+            bool auto_print = repl_print_expr && non_fn_count == 1 &&
+                              std::holds_alternative<ExprStmt>(s->node);
+            compile_stmt(*s, entry, ctx, top_scope, auto_print);
+        }
+
+        entry.replace_global_names(ctx.global_names);
+        int last_line = stmts.empty() ? 1 : stmts.back()->line;
+        entry.emit_op(OpCode::HALT, last_line);
+
+        if (enable_opt) optimize_chunk(entry);
+
+        for (auto& f : ctx.functions) f.chunk.replace_global_names(ctx.global_names);
+
+        globals_ = std::move(ctx.globals);
+        global_names_ = std::move(ctx.global_names);
+        fn_table_ = std::move(ctx.fn_table);
+        functions_ = std::move(ctx.functions);
+
+        return entry;
+    }
+
+    // Full source pipeline: validate the original AST before eliminating dead
+    // branches. compile() remains the lower-level bytecode codegen API.
+    Chunk compile_program(std::vector<StmtPtr>& stmts, bool repl_print_expr = false,
+                          bool enable_opt = true) {
+        if (enable_opt) {
+            validate_program(stmts, repl_print_expr);
+            optimize_ast(stmts);
+        }
+        return compile(stmts, repl_print_expr, enable_opt);
+    }
+
+    const std::vector<Function>& functions() const { return functions_; }
+
+    std::vector<std::string> function_names() const {
+        std::vector<std::string> names;
+        names.reserve(functions_.size());
+        for (const auto& f : functions_) names.push_back(f.name);
+        return names;
+    }
+
+    void reset() {
+        globals_.clear();
+        global_names_.clear();
+        fn_table_.clear();
+        functions_.clear();
+    }
+
+private:
+    struct FnSig { uint16_t id; uint8_t arity; };
+    struct Local { std::string name; int depth; };
+    struct ScopeState { bool in_function = false; int depth = 0; std::vector<Local> locals; };
+
+    struct CompileCtx {
+        std::unordered_map<std::string, uint16_t> globals;
+        std::vector<std::string> global_names;
+        std::unordered_map<std::string, FnSig> fn_table;
+        std::vector<Function> functions;
+        bool enable_opt = true;
+    };
+
+    std::unordered_map<std::string, uint16_t> globals_;
+    std::vector<std::string> global_names_;
+    std::unordered_map<std::string, FnSig> fn_table_;
+    std::vector<Function> functions_;
+
+    CompileCtx prepare_context(const std::vector<StmtPtr>& stmts, bool repl_print_expr,
+                               bool enable_opt) const {
         CompileCtx ctx;
         ctx.globals = globals_;
         ctx.global_names = global_names_;
@@ -63,77 +150,94 @@ public:
             }
         }
 
+        return ctx;
+    }
+
+    // Check name resolution, arity and lexical scope without emitting bytecode
+    // or imposing code-size limits on code that may later be optimized away.
+    void validate_expr(const Expr& e, const CompileCtx& ctx, const ScopeState& scope) const {
+        std::visit(Overloaded{
+            [&](const VarExpr& v) {
+                if (!resolve_local(v.name, scope)) (void)resolve_global(v.name, e.line, ctx);
+            },
+            [&](const UnaryExpr& u) { validate_expr(*u.operand, ctx, scope); },
+            [&](const BinaryExpr& b) {
+                validate_expr(*b.left, ctx, scope);
+                validate_expr(*b.right, ctx, scope);
+            },
+            [&](const CallExpr& c) {
+                auto it = ctx.fn_table.find(c.callee);
+                if (it == ctx.fn_table.end()) {
+                    throw std::runtime_error("[line " + std::to_string(e.line) +
+                                             "] Compile error: undefined function '" + c.callee + "'");
+                }
+                if (c.args.size() != it->second.arity) {
+                    throw std::runtime_error("[line " + std::to_string(e.line) +
+                                             "] Compile error: function '" + c.callee + "' expects " +
+                                             std::to_string(it->second.arity) + " argument(s), got " +
+                                             std::to_string(c.args.size()));
+                }
+                for (const auto& arg : c.args) validate_expr(*arg, ctx, scope);
+            },
+            [](const auto&) {}
+        }, e.node);
+    }
+
+    void validate_stmt(const Stmt& s, const CompileCtx& ctx, ScopeState& scope) const {
+        std::visit(Overloaded{
+            [&](const FnDeclStmt&) {
+                throw std::runtime_error("[line " + std::to_string(s.line) +
+                                         "] Compile error: nested function declarations are not supported");
+            },
+            [&](const ReturnStmt& r) {
+                if (!scope.in_function) throw std::runtime_error("[line " + std::to_string(s.line) +
+                                          "] Compile error: cannot use 'return' outside a function");
+                if (r.value) validate_expr(*r.value, ctx, scope);
+            },
+            [&](const LetStmt& l) {
+                validate_expr(*l.init, ctx, scope);
+                if (scope.depth > 0) declare_local(l.name, s.line, scope);
+            },
+            [&](const AssignStmt& a) {
+                validate_expr(*a.value, ctx, scope);
+                if (!resolve_local(a.name, scope)) (void)resolve_global(a.name, s.line, ctx);
+            },
+            [&](const PrintStmt& p) { validate_expr(*p.value, ctx, scope); },
+            [&](const ExprStmt& e) { validate_expr(*e.expr, ctx, scope); },
+            [&](const BlockStmt& b) {
+                ++scope.depth;
+                for (const auto& inner : b.stmts) validate_stmt(*inner, ctx, scope);
+                while (!scope.locals.empty() && scope.locals.back().depth == scope.depth)
+                    scope.locals.pop_back();
+                --scope.depth;
+            },
+            [&](const IfStmt& i) {
+                validate_expr(*i.cond, ctx, scope);
+                validate_stmt(*i.then_branch, ctx, scope);
+                if (i.else_branch) validate_stmt(*i.else_branch, ctx, scope);
+            },
+            [&](const WhileStmt& w) {
+                validate_expr(*w.cond, ctx, scope);
+                validate_stmt(*w.body, ctx, scope);
+            }
+        }, s.node);
+    }
+
+    void validate_program(const std::vector<StmtPtr>& stmts, bool repl_print_expr) const {
+        auto ctx = prepare_context(stmts, repl_print_expr, true);
         for (const auto& s : stmts) {
-            if (auto* fn = std::get_if<FnDeclStmt>(&s->node)) {
-                compile_function(*fn, s->line, ctx);
+            if (const auto* fn = std::get_if<FnDeclStmt>(&s->node)) {
+                ScopeState scope{true, 1, {}};
+                for (const auto& param : fn->params) declare_local(param, s->line, scope);
+                const auto& body = std::get<BlockStmt>(fn->body->node);
+                for (const auto& inner : body.stmts) validate_stmt(*inner, ctx, scope);
             }
         }
-
-        Chunk entry;
-        entry.global_names = ctx.global_names;
-        ScopeState top_scope{/*in_function=*/false, /*depth=*/0, {}};
-
-        size_t non_fn_count = 0;
+        ScopeState scope{false, 0, {}};
         for (const auto& s : stmts) {
-            if (!std::holds_alternative<FnDeclStmt>(s->node)) ++non_fn_count;
+            if (!std::holds_alternative<FnDeclStmt>(s->node)) validate_stmt(*s, ctx, scope);
         }
-
-        for (const auto& s : stmts) {
-            if (std::holds_alternative<FnDeclStmt>(s->node)) continue;
-            bool auto_print = repl_print_expr && non_fn_count == 1 &&
-                              std::holds_alternative<ExprStmt>(s->node);
-            compile_stmt(*s, entry, ctx, top_scope, auto_print);
-        }
-
-        entry.global_names = ctx.global_names;
-        int last_line = stmts.empty() ? 1 : stmts.back()->line;
-        entry.emit_op(OpCode::HALT, last_line);
-
-        if (enable_opt) optimize_chunk(entry);
-
-        for (auto& f : ctx.functions) f.chunk.global_names = ctx.global_names;
-
-        globals_ = std::move(ctx.globals);
-        global_names_ = std::move(ctx.global_names);
-        fn_table_ = std::move(ctx.fn_table);
-        functions_ = std::move(ctx.functions);
-
-        return entry;
     }
-
-    const std::vector<Function>& functions() const { return functions_; }
-
-    std::vector<std::string> function_names() const {
-        std::vector<std::string> names;
-        names.reserve(functions_.size());
-        for (const auto& f : functions_) names.push_back(f.name);
-        return names;
-    }
-
-    void reset() {
-        globals_.clear();
-        global_names_.clear();
-        fn_table_.clear();
-        functions_.clear();
-    }
-
-private:
-    struct FnSig { uint16_t id; uint8_t arity; };
-    struct Local { std::string name; int depth; };
-    struct ScopeState { bool in_function = false; int depth = 0; std::vector<Local> locals; };
-
-    struct CompileCtx {
-        std::unordered_map<std::string, uint16_t> globals;
-        std::vector<std::string> global_names;
-        std::unordered_map<std::string, FnSig> fn_table;
-        std::vector<Function> functions;
-        bool enable_opt = true;
-    };
-
-    std::unordered_map<std::string, uint16_t> globals_;
-    std::vector<std::string> global_names_;
-    std::unordered_map<std::string, FnSig> fn_table_;
-    std::vector<Function> functions_;
 
     std::optional<uint16_t> resolve_local(const std::string& name, const ScopeState& scope) const {
         for (int i = static_cast<int>(scope.locals.size()) - 1; i >= 0; --i) {
@@ -198,7 +302,7 @@ private:
     void compile_function(const FnDeclStmt& fn, int line, CompileCtx& ctx) const {
         uint16_t id = ctx.fn_table.at(fn.name).id;
         Chunk fn_chunk;
-        fn_chunk.global_names = ctx.global_names;
+        fn_chunk.replace_global_names(ctx.global_names);
 
         ScopeState scope{/*in_function=*/true, /*depth=*/1, {}};
         for (const auto& param : fn.params) declare_local(param, line, scope);

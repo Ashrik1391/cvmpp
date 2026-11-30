@@ -70,7 +70,7 @@ Running `./cvm` with no file argument starts the interactive REPL.
 
 ### REPL Commands
 
-Inside the interactive REPL (`./cvm`), statements are semicolon-terminated and multi-line brace blocks are buffered automatically:
+Inside the interactive REPL (`./cvm`), statements are semicolon-terminated and multi-line brace/parenthesis blocks are buffered automatically. A completed top-level `if` without a final `else` waits for the next line so an `else` can be entered separately. Submit a blank line to execute the pending conditional (especially before supplying runtime input), or enter the next statement.
 
 - `:help` — list REPL commands
 - `:tokens`, `:ast`, `:disasm`, `:trace`, `:opt` — toggle diagnostic/optimization flags
@@ -99,7 +99,8 @@ Comments begin with `//` and extend to the end of the line. Integer literals are
 
 Notes on language semantics:
 - `INT64_MIN` (`-9223372036854775808`) cannot be written as a single literal because unary `-` is applied after lexing an unsigned literal capped at `INT64_MAX`; construct it as `-9223372036854775807 - 1`.
-- `input` reads a signed 64-bit integer from `stdin`.
+- `input` reads one complete whitespace-delimited signed 64-bit integer from `stdin`; malformed tokens are rejected without poisoning subsequent REPL input.
+- Global names are registered before code generation to support forward references in function bodies. Reading a global before its first successful assignment raises a runtime error. In the REPL, earlier successful effects persist after runtime errors; a failed new declaration remains uninitialized, while a failed rebinding preserves the old value.
 - Top-level `let` rejects duplicate declarations in source files, while allowing rebinding across interactive REPL inputs; block-scoped `let` always rejects duplicates in the same scope.
 
 ```ebnf
@@ -141,6 +142,10 @@ primary     := INT
              | "(" expr ")" ;
 arg_list    := expr ( "," expr )* ;
 ```
+
+## C++ API invariants
+
+Use `Compiler::compile_program(ast, repl, enable_opt)` for the complete source pipeline; it validates the original AST before branch elimination. `Compiler::compile` is the lower-level bytecode generation API and does not perform AST optimization. Chunk constant and global-name tables are read-only through `constants()` and `global_names()`; use `add_constant`, `add_global`, or the corresponding `replace_*` methods to update them safely. The VM, optimizer and disassembler validate bytecode structure; function frames must terminate with `RET`.
 
 ## Bytecode ISA
 
