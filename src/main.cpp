@@ -4,11 +4,9 @@
 #include "parser.hpp"
 #include "vm.hpp"
 
-#include <chrono>
 #include <cctype>
 #include <limits>
 #include <fstream>
-#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -19,8 +17,6 @@ struct CliFlags {
     bool show_disasm = false;
     bool trace_vm = false;
     bool enable_opt = true;
-    bool bench = false;
-    cvm::DispatchMode dispatch = cvm::DispatchMode::Threaded;
     std::string file_path;
 };
 
@@ -32,10 +28,7 @@ static void print_usage(const char* prog) {
               << "  --ast                Print Abstract Syntax Tree (after optimization)\n"
               << "  --disasm             Print compiled bytecode disassembly\n"
               << "  --trace              Trace VM stack & instructions during execution\n"
-              << "  --no-opt             Disable AST constant folding & bytecode peephole pass\n"
-              << "  --dispatch=threaded  Use computed-goto VM dispatch (default)\n"
-              << "  --dispatch=switch    Use standard switch-case VM dispatch\n"
-              << "  --bench              Print VM execution time (ms) to stderr\n"
+              << "  --no-opt             Disable AST constant folding\n"
               << "  -h, --help           Show this help message\n";
 }
 
@@ -73,18 +66,8 @@ static int run_file(const CliFlags& flags) {
         if (flags.show_ast) cvm::print_ast(ast);
         if (flags.show_disasm) disassemble_all(chunk, compiler, flags.file_path);
 
-        cvm::VM vm(flags.trace_vm, flags.dispatch);
-        auto t0 = std::chrono::steady_clock::now();
+        cvm::VM vm(flags.trace_vm);
         vm.run(chunk, compiler.functions());
-        auto t1 = std::chrono::steady_clock::now();
-
-        if (flags.bench) {
-            double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            std::cerr << "[bench] dispatch="
-                      << (vm.effective_dispatch() == cvm::DispatchMode::Threaded ? "threaded" : "switch")
-                      << " opt=" << (flags.enable_opt ? "on" : "off")
-                      << " time=" << std::fixed << std::setprecision(2) << ms << " ms\n";
-        }
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << "\n";
         return 1;
@@ -95,7 +78,7 @@ static int run_file(const CliFlags& flags) {
 static int run_repl(CliFlags flags) {
     std::cout << "CVM++ REPL — type statements (semicolon-terminated), :help, or :quit\n";
     cvm::Compiler compiler;
-    cvm::VM vm(flags.trace_vm, flags.dispatch);
+    cvm::VM vm(flags.trace_vm);
 
     std::string buffer;
     int brace_depth = 0;
@@ -203,11 +186,6 @@ int main(int argc, char** argv) {
         else if (arg == "--disasm")            flags.show_disasm = true;
         else if (arg == "--trace")             flags.trace_vm = true;
         else if (arg == "--no-opt")            flags.enable_opt = false;
-        else if (arg == "--bench")             flags.bench = true;
-        else if (arg == "--dispatch=threaded") {
-            flags.dispatch = cvm::DispatchMode::Threaded;
-        }
-        else if (arg == "--dispatch=switch")   flags.dispatch = cvm::DispatchMode::Switch;
         else if (arg == "-h" || arg == "--help") {
             print_usage(argv[0]);
             return 0;
@@ -224,9 +202,5 @@ int main(int argc, char** argv) {
         }
     }
 
-#if !defined(__GNUC__) && !defined(__clang__)
-    if (flags.dispatch == cvm::DispatchMode::Threaded)
-        std::cerr << "Warning: threaded dispatch unsupported on this compiler; using switch\n";
-#endif
     return flags.file_path.empty() ? run_repl(flags) : run_file(flags);
 }

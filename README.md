@@ -1,13 +1,11 @@
 # CVM++
 
-A compact, header-only C++20 stack-based bytecode compiler and virtual machine with AST constant folding, peephole bytecode optimization, interactive REPL, disassembler, and both `switch`-based and computed-`goto` threaded dispatch.
+A compact, header-only C++20 stack-based bytecode compiler and virtual machine with AST constant folding, an interactive REPL, a disassembler, and a portable switch-based execution loop.
 
 ## Features
 
 - **Lexing & Recursive-Descent Parsing** into a `std::variant`-based AST ([lexer.hpp](src/lexer.hpp), [parser.hpp](src/parser.hpp), [ast.hpp](src/ast.hpp))
-- **Two-Stage Optimizer** ([optimizer.hpp](src/optimizer.hpp)):
-  - **AST pass**: overflow-safe 64-bit integer and boolean constant folding, plus dead `if`/`while` branch elimination
-  - **Bytecode peephole pass** (up to 8 fixpoint iterations): negation fusion (`GT+NOT -> LE`, `LE+NOT -> GT`, `LT+NOT -> GE`, `GE+NOT -> LT`, `EQ+NOT -> NEQ`, `NEQ+NOT -> EQ`), pure-push + `POP` removal, unreachable code elimination after `RET`/`JMP`/`HALT`, jump target remapping, and unreferenced constant compaction (with hash-indexed constant-pool deduplication during codegen)
+- **AST Constant Folding** ([optimizer.hpp](src/optimizer.hpp)): evaluates safe literal arithmetic and comparisons at compile time; retains all control-flow branches so the compiler checks them normally.
 - **Stack VM** ([vm.hpp](src/vm.hpp)):
   - Tagged `Value` representation (`nil`, 64-bit signed `int`, `bool`)
   - First-order functions with call frames (`MAX_CALL_DEPTH = 1024`)
@@ -62,10 +60,7 @@ Running `./cvm` with no file argument starts the interactive REPL.
 | `--ast` | Print Abstract Syntax Tree (after AST optimization, unless `--no-opt`) |
 | `--disasm` | Print compiled bytecode disassembly for all functions and top-level chunk |
 | `--trace` | Trace VM stack and instructions during execution (uses switch loop) |
-| `--no-opt` | Disable AST constant folding, constant deduplication, and bytecode peephole pass |
-| `--dispatch=threaded` | Use computed-`goto` VM dispatch (default on GCC/Clang; falls back to `switch` with a warning on other compilers) |
-| `--dispatch=switch` | Use standard `switch`-case VM dispatch |
-| `--bench` | Print VM execution time in milliseconds to `stderr` |
+| `--no-opt` | Disable AST constant folding |
 | `-h`, `--help` | Show help message |
 
 ### REPL Commands
@@ -145,7 +140,7 @@ arg_list    := expr ( "," expr )* ;
 
 ## C++ API invariants
 
-Use `Compiler::compile_program(ast, repl, enable_opt)` for the complete source pipeline; it validates the original AST before branch elimination. `Compiler::compile` is the lower-level bytecode generation API and does not perform AST optimization. Chunk constant and global-name tables are read-only through `constants()` and `global_names()`; use `add_constant`, `add_global`, or the corresponding `replace_*` methods to update them safely. The VM, optimizer and disassembler validate bytecode structure; function frames must terminate with `RET`.
+Use `Compiler::compile_program(ast, repl, enable_opt)` for the complete source pipeline; it optionally folds literal expressions and compiles every statement, including unreachable branches, checking name resolution and arity during code generation. `Compiler::compile` is the lower-level code generation API. Chunk constants and global names are read-only through `constants()` and `global_names()`; use `add_constant` or `replace_global_names` to populate them. The VM and disassembler validate bytecode structure; function frames must terminate with `RET`.
 
 ## Bytecode ISA
 
@@ -184,17 +179,8 @@ Multi-byte `u16` operands are encoded in big-endian order.
 | `PRINT` | `0x1C` | `OP_PRINT` | 1 B | — | `v ->`; prints `v` followed by `\n` |
 | `HALT` | `0x1D` | `OP_HALT` | 1 B | — | halts execution |
 
-## Benchmarks
+## Learning guide
 
-Measured on **Apple M4** (`Darwin arm64`), compiled with **Apple clang 21.0.0** (`make release`: `-std=c++20 -Wall -Wextra -Wpedantic -O3 -DNDEBUG`) running [examples/bench_fib.cvm](examples/bench_fib.cvm) (`fib(30) == 832040`), across 3 consecutive runs per configuration:
+Follow the source in this order: `token.hpp` and `lexer.hpp` → `ast.hpp` and `parser.hpp` → `chunk.hpp` → `compiler.hpp` → `vm.hpp` → `optimizer.hpp` → `main.cpp`. The advanced implementation is preserved separately in the `fix/cvmpp-correctness-audit` branch. This core version intentionally omits computed-goto dispatch, peephole rewriting, constant-pool deduplication, and benchmark-specific CLI options.
 
-| Dispatch Mode | Optimizer | Run 1 (ms) | Run 2 (ms) | Run 3 (ms) | Median (ms) |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `--dispatch=switch` | `--no-opt` (off) | 155.02 | 120.63 | 120.70 | **120.70** |
-| `--dispatch=switch` | on (default) | 105.63 | 105.93 | 104.39 | **105.63** |
-| `--dispatch=threaded` | `--no-opt` (off) | 92.42 | 93.64 | 92.58 | **92.58** |
-| `--dispatch=threaded` | on (default) | 82.97 | 83.83 | 83.82 | **83.82** |
-
-Peephole fusion (turning `n <= 1` from `OP_CONST 1; OP_GT; OP_NOT` into `OP_CONST 1; OP_LE`) and computed-`goto` threaded dispatch together reduce `fib(30)` runtime from `120.70 ms` median (`switch` + `--no-opt`) to `83.82 ms` median (`threaded` + optimizer enabled).
-
-On [examples/opt_demo.cvm](examples/opt_demo.cvm), the optimizer shrinks the compiled top-level chunk from **66 bytes** (`--no-opt`) down to **19 bytes** (71.2% reduction).
+To see the remaining optimization, compare `./cvm examples/opt_demo.cvm --no-opt --disasm` with `./cvm examples/opt_demo.cvm --disasm`.
