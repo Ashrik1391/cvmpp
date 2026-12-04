@@ -35,7 +35,7 @@ static void print_usage(const char* prog) {
               << "  --no-opt             Disable AST constant folding & bytecode peephole pass\n"
               << "  --dispatch=threaded  Use computed-goto VM dispatch (default)\n"
               << "  --dispatch=switch    Use standard switch-case VM dispatch\n"
-              << "  --bench              Print VM execution time (ms) to stderr\n"
+              << "  --bench              Print VM run time, including validation (ms), to stderr\n"
               << "  -h, --help           Show this help message\n";
 }
 
@@ -101,6 +101,7 @@ static int run_repl(CliFlags flags) {
     int brace_depth = 0;
     int paren_depth = 0;
     bool pending_else = false;
+    bool awaiting_else_block = false;
 
     auto execute_buffer = [&]() {
         if (buffer.empty()) return;
@@ -124,6 +125,7 @@ static int run_repl(CliFlags flags) {
         buffer.clear();
         brace_depth = paren_depth = 0;
         pending_else = false;
+        awaiting_else_block = false;
     };
 
     auto can_accept_else = [&]() {
@@ -142,7 +144,7 @@ static int run_repl(CliFlags flags) {
     };
 
     while (true) {
-        std::cout << (buffer.empty() ? "cvm> " : "...  ") << std::flush;
+        std::cout << (pending_else ? "else or blank> " : (buffer.empty() ? "cvm> " : "...  ")) << std::flush;
         std::string line;
         if (!std::getline(std::cin, line)) {
             execute_buffer();
@@ -156,15 +158,28 @@ static int run_repl(CliFlags flags) {
             (line.size() == first + 4 ||
              (!std::isalnum(static_cast<unsigned char>(line[first + 4])) && line[first + 4] != '_'));
 
-        if (pending_else && comment) continue;
-        if (pending_else && !starts_else) execute_buffer();
-        if (pending_else && starts_else) pending_else = false;
+        if (pending_else) {
+            if (comment) continue;
+            if (blank) {
+                execute_buffer();
+                continue;
+            }
+            if (!starts_else) {
+                // Never use a runtime input line as implicit source submission.
+                std::cerr << "Enter an else branch or a blank line to execute the pending if; line not submitted.\n";
+                continue;
+            }
+            pending_else = false;
+        }
+        if (awaiting_else_block && (blank || comment)) continue;
+        awaiting_else_block = false;
 
         if (buffer.empty()) {
             if (line == ":quit" || line == ":exit") break;
             if (line == ":help") {
                 std::cout << "Commands: :tokens :ast :disasm :trace :opt :reset :quit\n"
-                             "Enter a blank line to execute a completed if without an else.\n";
+                             "Enter an else branch or a blank line to execute a completed if.\n"
+                             "Supply runtime input only after submitting the conditional.\n";
                 continue;
             }
             if (line == ":tokens") { flags.show_tokens = !flags.show_tokens; std::cout << "tokens=" << flags.show_tokens << "\n"; continue; }
@@ -185,9 +200,12 @@ static int run_repl(CliFlags flags) {
         }
         buffer += line + "\n";
         if (brace_depth > 0 || paren_depth > 0) continue;
-        // A line containing only 'else' may be followed by its block.
-        if (starts_else && line.find_first_not_of(" \t\r", first + 4) == std::string::npos)
+        // A bare 'else', including trailing line comments, awaits its block.
+        const std::string code_line = line.substr(0, line.find("//"));
+        if (starts_else && code_line.find_first_not_of(" \t\r", first + 4) == std::string::npos) {
+            awaiting_else_block = true;
             continue;
+        }
         if (can_accept_else()) { pending_else = true; continue; }
         execute_buffer();
     }
