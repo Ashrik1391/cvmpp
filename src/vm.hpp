@@ -3,6 +3,7 @@
 #include "chunk.hpp"
 
 #include <iostream>
+#include <charconv>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -26,7 +27,13 @@ public:
 
     void set_trace(bool trace) { trace_ = trace; }
     void set_dispatch(DispatchMode mode) { mode_ = mode; }
-    void reset() { stack_.clear(); globals_.clear(); frames_.clear(); }
+    void reset() { stack_.clear(); globals_.clear(); initialized_.clear(); frames_.clear(); }
+    DispatchMode effective_dispatch() const noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+        if (!trace_ && mode_ == DispatchMode::Threaded) return DispatchMode::Threaded;
+#endif
+        return DispatchMode::Switch;
+    }
 
     void run(const Chunk& entry, const std::vector<Function>& functions = {},
              std::istream& in = std::cin, std::ostream& out = std::cout,
@@ -34,16 +41,21 @@ public:
         stack_.clear();
         frames_.clear();
 
+        entry.validate_structure();
+        for (const auto& fn : functions) fn.chunk.validate_structure();
+
         if (reset_globals) {
-            globals_.assign(entry.global_names.size(), Value::nil());
-        } else if (globals_.size() < entry.global_names.size()) {
-            globals_.resize(entry.global_names.size(), Value::nil());
+            globals_.assign(entry.global_names().size(), Value::nil());
+            initialized_.assign(globals_.size(), false);
+        } else if (globals_.size() < entry.global_names().size()) {
+            globals_.resize(entry.global_names().size(), Value::nil());
+            initialized_.resize(globals_.size(), false);
         }
 
         frames_.push_back(CallFrame{&entry, 0, 0, "<script>"});
 
 #if defined(__GNUC__) || defined(__clang__)
-        if (!trace_ && mode_ == DispatchMode::Threaded) {
+        if (effective_dispatch() == DispatchMode::Threaded) {
             run_threaded(functions, in, out);
             return;
         }
@@ -63,7 +75,20 @@ private:
     DispatchMode mode_;
     std::vector<Value> stack_;
     std::vector<Value> globals_;
+    std::vector<bool> initialized_;
     std::vector<CallFrame> frames_;
+
+    static bool read_integer(std::istream& in, int64_t& value) {
+        std::string token;
+        if (!(in >> token)) return false;
+        std::string_view text(token);
+        if (!text.empty() && text.front() == '+') {
+            text.remove_prefix(1);
+            if (text.empty() || text.front() == '-' || text.front() == '+') return false;
+        }
+        auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+        return result.ec == std::errc{} && result.ptr == text.data() + text.size();
+    }
 
     static bool checked_add(int64_t a, int64_t b, int64_t& out) {
         if ((b > 0 && a > std::numeric_limits<int64_t>::max() - b) ||
@@ -151,8 +176,8 @@ private:
         CallFrame* frame = &frames_.back();
         const uint8_t* code = frame->chunk->code.data();
         size_t code_len = frame->chunk->code.size();
-        const Value* consts = frame->chunk->constants.data();
-        size_t const_len = frame->chunk->constants.size();
+        const Value* consts = frame->chunk->constants().data();
+        size_t const_len = frame->chunk->constants().size();
         size_t ip = frame->ip;
 
         auto finish = [&]() {
@@ -229,6 +254,7 @@ private:
                 case OpCode::GET_GLOBAL: {
                     uint16_t s = read_u16();
                     if (s >= globals_.size()) fail("Global slot out of bounds");
+                    if (!initialized_[s]) fail("Read of uninitialized global");
                     stack_.push_back(globals_[s]);
                     break;
                 }
@@ -236,6 +262,7 @@ private:
                     uint16_t s = read_u16();
                     if (s >= globals_.size()) fail("Global slot out of bounds");
                     globals_[s] = pop();
+                    initialized_[s] = true;
                     break;
                 }
 
@@ -301,8 +328,8 @@ private:
                     frame = &frames_.back();
                     code = frame->chunk->code.data();
                     code_len = frame->chunk->code.size();
-                    consts = frame->chunk->constants.data();
-                    const_len = frame->chunk->constants.size();
+                    consts = frame->chunk->constants().data();
+                    const_len = frame->chunk->constants().size();
                     ip = 0;
                     break;
                 }
@@ -316,22 +343,25 @@ private:
                     frame = &frames_.back();
                     code = frame->chunk->code.data();
                     code_len = frame->chunk->code.size();
-                    consts = frame->chunk->constants.data();
-                    const_len = frame->chunk->constants.size();
+                    consts = frame->chunk->constants().data();
+                    const_len = frame->chunk->constants().size();
                     ip = frame->ip;
                     break;
                 }
                 case OpCode::INPUT: {
                     int64_t val = 0;
-                    if (!(in >> val)) fail("Invalid integer input");
+                    if (!read_integer(in, val)) fail("Invalid integer input");
                     stack_.push_back(Value::from_int(val));
                     break;
                 }
                 case OpCode::PRINT: out << pop() << "\n"; break;
-                case OpCode::HALT:  finish(); return;
+                case OpCode::HALT:
+                    if (frames_.size() != 1) fail("HALT inside a function");
+                    finish(); return;
                 default:            fail("Unknown opcode");
             }
         }
+        if (frames_.size() != 1) fail("Function ended without RET");
         finish();
     }
 
@@ -359,8 +389,8 @@ private:
         CallFrame* frame = &frames_.back();
         const uint8_t* code = frame->chunk->code.data();
         size_t code_len = frame->chunk->code.size();
-        const Value* consts = frame->chunk->constants.data();
-        size_t const_len = frame->chunk->constants.size();
+        const Value* consts = frame->chunk->constants().data();
+        size_t const_len = frame->chunk->constants().size();
         size_t ip = frame->ip;
 
         auto finish = [&]() {
@@ -403,7 +433,10 @@ private:
 
 #define DISPATCH()                                                                \
     do {                                                                          \
-        if (ip >= code_len) { finish(); return; }                                 \
+        if (ip >= code_len) {                                                     \
+            if (frames_.size() != 1) fail("Function ended without RET");           \
+            finish(); return;                                                     \
+        }                                                                         \
         uint8_t cvm_op_ = code[ip++];                                             \
         if (cvm_op_ >= sizeof(dispatch_table) / sizeof(dispatch_table[0])) {      \
             fail("Unknown opcode");                                               \
@@ -439,6 +472,7 @@ private:
         L_GET_GLOBAL: {
             uint16_t s = read_u16();
             if (s >= globals_.size()) fail("Global slot out of bounds");
+            if (!initialized_[s]) fail("Read of uninitialized global");
             stack_.push_back(globals_[s]);
             DISPATCH();
         }
@@ -446,6 +480,7 @@ private:
             uint16_t s = read_u16();
             if (s >= globals_.size()) fail("Global slot out of bounds");
             globals_[s] = pop();
+            initialized_[s] = true;
             DISPATCH();
         }
 
@@ -511,8 +546,8 @@ private:
             frame = &frames_.back();
             code = frame->chunk->code.data();
             code_len = frame->chunk->code.size();
-            consts = frame->chunk->constants.data();
-            const_len = frame->chunk->constants.size();
+            consts = frame->chunk->constants().data();
+            const_len = frame->chunk->constants().size();
             ip = 0;
             DISPATCH();
         }
@@ -526,19 +561,21 @@ private:
             frame = &frames_.back();
             code = frame->chunk->code.data();
             code_len = frame->chunk->code.size();
-            consts = frame->chunk->constants.data();
-            const_len = frame->chunk->constants.size();
+            consts = frame->chunk->constants().data();
+            const_len = frame->chunk->constants().size();
             ip = frame->ip;
             DISPATCH();
         }
         L_INPUT: {
             int64_t val = 0;
-            if (!(in >> val)) fail("Invalid integer input");
+            if (!read_integer(in, val)) fail("Invalid integer input");
             stack_.push_back(Value::from_int(val));
             DISPATCH();
         }
         L_PRINT: out << pop() << "\n"; DISPATCH();
-        L_HALT:  finish(); return;
+        L_HALT:
+            if (frames_.size() != 1) fail("HALT inside a function");
+            finish(); return;
 
 #undef DISPATCH
     }

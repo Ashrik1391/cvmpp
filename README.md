@@ -65,12 +65,12 @@ Running `./cvm` with no file argument starts the interactive REPL.
 | `--no-opt` | Disable AST constant folding, constant deduplication, and bytecode peephole pass |
 | `--dispatch=threaded` | Use computed-`goto` VM dispatch (default on GCC/Clang; falls back to `switch` with a warning on other compilers) |
 | `--dispatch=switch` | Use standard `switch`-case VM dispatch |
-| `--bench` | Print VM execution time in milliseconds to `stderr` |
+| `--bench` | Print VM run time (including bytecode validation and execution) in milliseconds to `stderr` |
 | `-h`, `--help` | Show help message |
 
 ### REPL Commands
 
-Inside the interactive REPL (`./cvm`), statements are semicolon-terminated and multi-line brace blocks are buffered automatically:
+Inside the interactive REPL (`./cvm`), statements are semicolon-terminated and multi-line brace/parenthesis blocks are buffered automatically. A completed top-level `if` without a final `else` waits at the `else or blank>` prompt. Enter an `else` branch or submit a blank line to execute the pending conditional. A comment after a bare `else` is allowed, as are comments and blank lines before its block. Other nonblank lines at the pending prompt are rejected and must be re-entered after submission. Always submit the conditional before supplying runtime `input` or entering another statement.
 
 - `:help` — list REPL commands
 - `:tokens`, `:ast`, `:disasm`, `:trace`, `:opt` — toggle diagnostic/optimization flags
@@ -99,7 +99,8 @@ Comments begin with `//` and extend to the end of the line. Integer literals are
 
 Notes on language semantics:
 - `INT64_MIN` (`-9223372036854775808`) cannot be written as a single literal because unary `-` is applied after lexing an unsigned literal capped at `INT64_MAX`; construct it as `-9223372036854775807 - 1`.
-- `input` reads a signed 64-bit integer from `stdin`.
+- `input` reads one complete whitespace-delimited signed 64-bit integer from `stdin`; malformed tokens are rejected without poisoning subsequent REPL input.
+- Global names are registered before code generation to support forward references in function bodies. Reading a global before its first successful assignment raises a runtime error. In the REPL, earlier successful effects persist after runtime errors; a failed new declaration remains uninitialized, while a failed rebinding preserves the old value.
 - Top-level `let` rejects duplicate declarations in source files, while allowing rebinding across interactive REPL inputs; block-scoped `let` always rejects duplicates in the same scope.
 
 ```ebnf
@@ -142,6 +143,10 @@ primary     := INT
 arg_list    := expr ( "," expr )* ;
 ```
 
+## C++ API invariants
+
+Use `Compiler::compile_program(ast, repl, enable_opt)` for the complete source pipeline; it validates the original AST before branch elimination. `Compiler::compile` is the lower-level bytecode generation API and does not perform AST optimization. Chunk constant and global-name tables are read-only through `constants()` and `global_names()`; use `add_constant`, `add_global`, or the corresponding `replace_*` methods to update them safely. The VM, optimizer and disassembler validate bytecode structure; function frames must terminate with `RET`. Structural validation is not a complete control-flow or operand-stack verifier, so arbitrary bytecode should not be treated as trusted or sandboxed.
+
 ## Bytecode ISA
 
 Multi-byte `u16` operands are encoded in big-endian order.
@@ -180,6 +185,8 @@ Multi-byte `u16` operands are encoded in big-endian order.
 | `HALT` | `0x1D` | `OP_HALT` | 1 B | — | halts execution |
 
 ## Benchmarks
+
+**Historical baseline:** the measurements below predate the correctness-audit changes. The current `--bench` timer includes bytecode validation, VM initialization, execution and cleanup; it excludes lexing, parsing and compilation. Re-run the measurements on the updated release build before quoting them as current results.
 
 Measured on **Apple M4** (`Darwin arm64`), compiled with **Apple clang 21.0.0** (`make release`: `-std=c++20 -Wall -Wextra -Wpedantic -O3 -DNDEBUG`) running [examples/bench_fib.cvm](examples/bench_fib.cvm) (`fib(30) == 832040`), across 3 consecutive runs per configuration:
 

@@ -5,6 +5,8 @@
 #include "vm.hpp"
 
 #include <chrono>
+#include <cctype>
+#include <limits>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -33,7 +35,7 @@ static void print_usage(const char* prog) {
               << "  --no-opt             Disable AST constant folding & bytecode peephole pass\n"
               << "  --dispatch=threaded  Use computed-goto VM dispatch (default)\n"
               << "  --dispatch=switch    Use standard switch-case VM dispatch\n"
-              << "  --bench              Print VM execution time (ms) to stderr\n"
+              << "  --bench              Print VM run time, including validation (ms), to stderr\n"
               << "  -h, --help           Show this help message\n";
 }
 
@@ -66,11 +68,9 @@ static int run_file(const CliFlags& flags) {
 
         cvm::Parser parser(tokens);
         auto ast = parser.parse();
-        if (flags.enable_opt) cvm::optimize_ast(ast);
-        if (flags.show_ast) cvm::print_ast(ast);
-
         cvm::Compiler compiler;
-        cvm::Chunk chunk = compiler.compile(ast, /*repl_print_expr=*/false, flags.enable_opt);
+        cvm::Chunk chunk = compiler.compile_program(ast, /*repl_print_expr=*/false, flags.enable_opt);
+        if (flags.show_ast) cvm::print_ast(ast);
         if (flags.show_disasm) disassemble_all(chunk, compiler, flags.file_path);
 
         cvm::VM vm(flags.trace_vm, flags.dispatch);
@@ -81,7 +81,7 @@ static int run_file(const CliFlags& flags) {
         if (flags.bench) {
             double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             std::cerr << "[bench] dispatch="
-                      << (flags.dispatch == cvm::DispatchMode::Threaded ? "threaded" : "switch")
+                      << (vm.effective_dispatch() == cvm::DispatchMode::Threaded ? "threaded" : "switch")
                       << " opt=" << (flags.enable_opt ? "on" : "off")
                       << " time=" << std::fixed << std::setprecision(2) << ms << " ms\n";
         }
@@ -99,19 +99,87 @@ static int run_repl(CliFlags flags) {
 
     std::string buffer;
     int brace_depth = 0;
+    int paren_depth = 0;
+    bool pending_else = false;
+    bool awaiting_else_block = false;
+
+    auto execute_buffer = [&]() {
+        if (buffer.empty()) return;
+        try {
+            cvm::Lexer lexer(buffer);
+            auto tokens = lexer.tokenize();
+            if (flags.show_tokens)
+                for (const auto& t : tokens) std::cout << t << "\n";
+            auto ast = cvm::Parser(std::move(tokens)).parse();
+            auto chunk = compiler.compile_program(ast, true, flags.enable_opt);
+            if (flags.show_ast) cvm::print_ast(ast);
+            if (flags.show_disasm) disassemble_all(chunk, compiler, "repl");
+            vm.run(chunk, compiler.functions(), std::cin, std::cout, false);
+        } catch (const std::exception& ex) {
+            std::cerr << ex.what() << "\n";
+            if (std::cin.fail() && !std::cin.eof()) {
+                std::cin.clear();
+                std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+            }
+        }
+        buffer.clear();
+        brace_depth = paren_depth = 0;
+        pending_else = false;
+        awaiting_else_block = false;
+    };
+
+    auto can_accept_else = [&]() {
+        try {
+            auto ast = cvm::Parser(cvm::Lexer(buffer).tokenize()).parse();
+            if (ast.empty()) return false;
+            const cvm::Stmt* stmt = ast.back().get();
+            while (const auto* branch = std::get_if<cvm::IfStmt>(&stmt->node)) {
+                if (!branch->else_branch) return true;
+                stmt = branch->else_branch.get();
+            }
+        } catch (const std::exception&) {
+            // Execute the buffer below to report the original parser error.
+        }
+        return false;
+    };
 
     while (true) {
-        std::cout << (buffer.empty() ? "cvm> " : "...  ") << std::flush;
+        std::cout << (pending_else ? "else or blank> " : (buffer.empty() ? "cvm> " : "...  ")) << std::flush;
         std::string line;
         if (!std::getline(std::cin, line)) {
+            execute_buffer();
             std::cout << "\n";
             break;
         }
+        auto first = line.find_first_not_of(" \t\r");
+        bool blank = first == std::string::npos;
+        bool comment = !blank && line.compare(first, 2, "//") == 0;
+        bool starts_else = !blank && line.compare(first, 4, "else") == 0 &&
+            (line.size() == first + 4 ||
+             (!std::isalnum(static_cast<unsigned char>(line[first + 4])) && line[first + 4] != '_'));
+
+        if (pending_else) {
+            if (comment) continue;
+            if (blank) {
+                execute_buffer();
+                continue;
+            }
+            if (!starts_else) {
+                // Never use a runtime input line as implicit source submission.
+                std::cerr << "Enter an else branch or a blank line to execute the pending if; line not submitted.\n";
+                continue;
+            }
+            pending_else = false;
+        }
+        if (awaiting_else_block && (blank || comment)) continue;
+        awaiting_else_block = false;
 
         if (buffer.empty()) {
             if (line == ":quit" || line == ":exit") break;
             if (line == ":help") {
-                std::cout << "Commands: :tokens :ast :disasm :trace :opt :reset :quit\n";
+                std::cout << "Commands: :tokens :ast :disasm :trace :opt :reset :quit\n"
+                             "Enter an else branch or a blank line to execute a completed if.\n"
+                             "Supply runtime input only after submitting the conditional.\n";
                 continue;
             }
             if (line == ":tokens") { flags.show_tokens = !flags.show_tokens; std::cout << "tokens=" << flags.show_tokens << "\n"; continue; }
@@ -120,38 +188,26 @@ static int run_repl(CliFlags flags) {
             if (line == ":trace")  { flags.trace_vm = !flags.trace_vm; vm.set_trace(flags.trace_vm); std::cout << "trace=" << flags.trace_vm << "\n"; continue; }
             if (line == ":opt")    { flags.enable_opt = !flags.enable_opt;   std::cout << "opt=" << flags.enable_opt << "\n"; continue; }
             if (line == ":reset")  { compiler.reset(); vm.reset(); std::cout << "State reset.\n"; continue; }
-            if (line.empty()) continue;
+            if (blank || comment) continue;
         }
 
         for (size_t i = 0; i < line.size(); ++i) {
             if (line[i] == '/' && i + 1 < line.size() && line[i + 1] == '/') break;
             if (line[i] == '{') ++brace_depth;
-            else if (line[i] == '}' && brace_depth > 0) --brace_depth;
+            else if (line[i] == '}') --brace_depth;
+            else if (line[i] == '(') ++paren_depth;
+            else if (line[i] == ')') --paren_depth;
         }
         buffer += line + "\n";
-        if (brace_depth > 0) continue;
-        brace_depth = 0;
-
-        try {
-            cvm::Lexer lexer(buffer);
-            auto tokens = lexer.tokenize();
-            if (flags.show_tokens) {
-                for (const auto& t : tokens) std::cout << t << "\n";
-            }
-
-            cvm::Parser parser(tokens);
-            auto ast = parser.parse();
-            if (flags.enable_opt) cvm::optimize_ast(ast);
-            if (flags.show_ast) cvm::print_ast(ast);
-
-            cvm::Chunk chunk = compiler.compile(ast, /*repl_print_expr=*/true, flags.enable_opt);
-            if (flags.show_disasm) disassemble_all(chunk, compiler, "repl");
-
-            vm.run(chunk, compiler.functions(), std::cin, std::cout, /*reset_globals=*/false);
-        } catch (const std::exception& ex) {
-            std::cerr << ex.what() << "\n";
+        if (brace_depth > 0 || paren_depth > 0) continue;
+        // A bare 'else', including trailing line comments, awaits its block.
+        const std::string code_line = line.substr(0, line.find("//"));
+        if (starts_else && code_line.find_first_not_of(" \t\r", first + 4) == std::string::npos) {
+            awaiting_else_block = true;
+            continue;
         }
-        buffer.clear();
+        if (can_accept_else()) { pending_else = true; continue; }
+        execute_buffer();
     }
     return 0;
 }
@@ -167,9 +223,6 @@ int main(int argc, char** argv) {
         else if (arg == "--no-opt")            flags.enable_opt = false;
         else if (arg == "--bench")             flags.bench = true;
         else if (arg == "--dispatch=threaded") {
-#if !defined(__GNUC__) && !defined(__clang__)
-            std::cerr << "Warning: threaded dispatch unsupported on this compiler; using switch\n";
-#endif
             flags.dispatch = cvm::DispatchMode::Threaded;
         }
         else if (arg == "--dispatch=switch")   flags.dispatch = cvm::DispatchMode::Switch;
@@ -181,9 +234,17 @@ int main(int argc, char** argv) {
             print_usage(argv[0]);
             return 1;
         } else {
+            if (!flags.file_path.empty()) {
+                std::cerr << "Error: only one source file may be supplied\n";
+                return 1;
+            }
             flags.file_path = arg;
         }
     }
 
+#if !defined(__GNUC__) && !defined(__clang__)
+    if (flags.dispatch == cvm::DispatchMode::Threaded)
+        std::cerr << "Warning: threaded dispatch unsupported on this compiler; using switch\n";
+#endif
     return flags.file_path.empty() ? run_repl(flags) : run_file(flags);
 }
